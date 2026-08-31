@@ -2,7 +2,13 @@
 // 直接测纯函数 + 测 safeFetch 的几个 integration case(协议拒绝 / trustHost 跳过)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isPrivateIPv4, isPrivateIPv6, safeFetch, UnsafeURLError } from '../../src/utils/safeFetch.js';
+import {
+  isPrivateIPv4,
+  isPrivateIPv6,
+  readResponseText,
+  safeFetch,
+  UnsafeURLError,
+} from '../../src/utils/safeFetch.js';
 
 // ─── isPrivateIPv4 纯函数测试 ──────────────────────────────
 
@@ -156,6 +162,23 @@ test('safeFetch — IPv6 ::1 字面量 拒', async () => {
   await assert.rejects(
     safeFetch('http://[::1]/x'),
     (err: unknown) => err instanceof UnsafeURLError,
+  );
+});
+
+test('safeFetch 拒绝非法 timeoutMs', async () => {
+  for (const timeoutMs of [-1, 0, 1.5, Infinity, Number.NaN, 60_001]) {
+    await assert.rejects(
+      safeFetch('https://example.com/', undefined, { timeoutMs }),
+      /timeoutMs 必须是 1 到 60000 之间的整数/,
+    );
+  }
+});
+
+test('readResponseText 在超过限制时停止读取响应流', async () => {
+  const response = new Response('1234567890');
+  await assert.rejects(
+    readResponseText(response, 5),
+    /响应体超过 5 字节限制/,
   );
 });
 

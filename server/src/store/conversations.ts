@@ -8,6 +8,7 @@ import type {
   ConversationKind,
   ConversationMember,
   ConversationMessage,
+  ConversationAttachment,
   ConversationPauseReason,
   ConversationProtectionBoundary,
   ConversationSchedulerMode,
@@ -22,6 +23,7 @@ const BLOCKED_IDS = new Set(['__proto__', 'constructor']);
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 200;
 const MAX_AVATAR_CHARS = 1_000_000;
+const MAX_SCHEDULER_PROMPT_CHARS = 12_000;
 
 interface ConversationRow {
   id: string;
@@ -41,6 +43,7 @@ interface ConversationRow {
   scheduler_mode: ConversationSchedulerMode;
   scheduler_llm: string | null;
   scheduler_agent_id: string | null;
+  scheduler_prompt: string | null;
   created_at: number;
   updated_at: number;
   member_count?: number;
@@ -72,6 +75,7 @@ interface MessageRow {
   sender_type: ConversationSenderType;
   content: string;
   mentions: unknown;
+  attachments: unknown;
   protection_boundary: ConversationProtectionBoundary | null;
   created_at: number;
 }
@@ -94,6 +98,42 @@ function parseStringArray(value: unknown): string[] {
     return Array.isArray(parsed)
       ? parsed.filter((item): item is string => typeof item === 'string')
       : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseConversationAttachments(value: unknown): ConversationAttachment[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item): ConversationAttachment | null => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        const attachment = item as Partial<ConversationAttachment>;
+        if (
+          typeof attachment.name !== 'string'
+          || typeof attachment.size !== 'number'
+          || !Number.isFinite(attachment.size)
+          || typeof attachment.contentBase64 !== 'string'
+        ) {
+          return null;
+        }
+        if (
+          attachment.mimeType !== undefined
+          && typeof attachment.mimeType !== 'string'
+        ) {
+          return null;
+        }
+        return {
+          name: attachment.name,
+          size: attachment.size,
+          ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+          contentBase64: attachment.contentBase64,
+        };
+      })
+      .filter((item): item is ConversationAttachment => item !== null);
   } catch {
     return [];
   }
@@ -144,6 +184,7 @@ function requireSchedulerConfig(input: CreateConversationInput): {
   schedulerMode: ConversationSchedulerMode;
   schedulerLlm: string | null;
   schedulerAgentId: string | null;
+  schedulerPrompt: string | null;
 } {
   const schedulerMode = input.schedulerMode ?? 'none';
   if (!['none', 'llm', 'agent'].includes(schedulerMode)) {
@@ -157,26 +198,43 @@ function requireSchedulerConfig(input: CreateConversationInput): {
       schedulerMode,
       schedulerLlm: requireSafeId(input.schedulerLlm, '调度器 LLM'),
       schedulerAgentId: null,
+      schedulerPrompt: optionalSchedulerPrompt(input.schedulerPrompt),
     };
   }
   if (schedulerMode === 'agent') {
-    if (input.schedulerLlm !== undefined) {
-      throw new Error('Agent 调度器不能配置调度器 LLM');
+    if (input.schedulerLlm !== undefined || input.schedulerPrompt !== undefined) {
+      throw new Error('Agent 调度器不能配置调度器 LLM 或提示词');
     }
     return {
       schedulerMode,
       schedulerLlm: null,
       schedulerAgentId: requireSafeId(input.schedulerAgentId, '调度器 Agent'),
+      schedulerPrompt: null,
     };
   }
-  if (input.schedulerLlm !== undefined || input.schedulerAgentId !== undefined) {
+  if (
+    input.schedulerLlm !== undefined
+    || input.schedulerAgentId !== undefined
+    || input.schedulerPrompt !== undefined
+  ) {
     throw new Error('未启用调度器时不能配置调度器来源');
   }
   return {
     schedulerMode,
     schedulerLlm: null,
     schedulerAgentId: null,
+    schedulerPrompt: null,
   };
+}
+
+function optionalSchedulerPrompt(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (typeof value !== 'string') throw new Error('调度器提示词必须是字符串');
+  const prompt = value.trim();
+  if (prompt.length > MAX_SCHEDULER_PROMPT_CHARS) {
+    throw new Error(`调度器提示词不能超过 ${MAX_SCHEDULER_PROMPT_CHARS} 个字符`);
+  }
+  return prompt || null;
 }
 
 function fromConversationRow(row: ConversationRow): Conversation {
@@ -198,6 +256,7 @@ function fromConversationRow(row: ConversationRow): Conversation {
     schedulerMode: row.scheduler_mode,
     schedulerLlm: row.scheduler_llm ?? undefined,
     schedulerAgentId: row.scheduler_agent_id ?? undefined,
+    schedulerPrompt: row.scheduler_prompt ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -215,6 +274,7 @@ function fromMemberRow(row: MemberRow): ConversationMember {
 }
 
 function fromMessageRow(row: MessageRow): ConversationMessage {
+  const attachments = parseConversationAttachments(row.attachments);
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -223,6 +283,7 @@ function fromMessageRow(row: MessageRow): ConversationMessage {
     senderType: row.sender_type,
     content: row.content,
     mentions: parseStringArray(row.mentions),
+    ...(attachments.length > 0 ? { attachments } : {}),
     protectionBoundary: row.protection_boundary ?? undefined,
     createdAt: row.created_at,
   };
@@ -330,9 +391,9 @@ export class ConversationRepo {
         `INSERT INTO conversations (
           id, kind, title, avatar, created_by, agent_message_limit, max_consecutive_speeches,
           max_message_chars, cooldown_ms, paused, pause_reason, pinned, muted,
-          last_read_sequence, scheduler_mode, scheduler_llm, scheduler_agent_id,
+          last_read_sequence, scheduler_mode, scheduler_llm, scheduler_agent_id, scheduler_prompt,
           created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, NULL, 0, 0, 0, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, NULL, 0, 0, 0, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         input.kind,
@@ -345,6 +406,7 @@ export class ConversationRepo {
         scheduler.schedulerMode,
         scheduler.schedulerLlm,
         scheduler.schedulerAgentId,
+        scheduler.schedulerPrompt,
         now,
         now,
       );
@@ -666,29 +728,112 @@ export class ConversationRepo {
     return append();
   }
 
-  appendHumanMessageAndResumeLimit(
+  rollbackHumanMessage(
+    id: string,
+    messageId: string,
+  ): { rolledBackMessage: ConversationMessage; messages: ConversationMessage[] } {
+    const conversationId = requireSafeId(id, '会话 id');
+    const safeMessageId = requireSafeId(messageId, '消息 id');
+    const rollback = this.db.transaction(() => {
+      const conversation = this.requireConversation(conversationId);
+      const row = this.db.prepare(
+        `SELECT * FROM conversation_messages WHERE conversation_id = ? AND id = ?`,
+      ).get(conversationId, safeMessageId) as MessageRow | undefined;
+      if (!row) throw new Error('消息不存在');
+      if (row.sender_type !== 'human') throw new Error('只能回退用户消息');
+
+      this.db.prepare(
+        `DELETE FROM conversation_messages WHERE conversation_id = ? AND sequence >= ?`,
+      ).run(conversationId, row.sequence);
+      this.db.prepare(
+        `UPDATE conversations
+         SET last_read_sequence = MIN(last_read_sequence, ?), updated_at = ?
+         WHERE id = ?`,
+      ).run(Math.max(0, row.sequence - 1), Date.now(), conversation.id);
+      return fromMessageRow(row);
+    });
+    const rolledBackMessage = rollback();
+    return {
+      rolledBackMessage,
+      messages: this.listMessages(conversationId, { limit: MAX_LIMIT }),
+    };
+  }
+
+  regenerateAgentMessage(
+    id: string,
+    messageId: string,
+  ): { triggerMessage: ConversationMessage; messages: ConversationMessage[] } {
+    const conversationId = requireSafeId(id, '会话 id');
+    const safeMessageId = requireSafeId(messageId, '消息 id');
+    const regenerate = this.db.transaction(() => {
+      const conversation = this.requireConversation(conversationId);
+      if (conversation.paused && conversation.pauseReason === 'manual') {
+        throw new Error('会话已手动暂停，无法重新生成');
+      }
+      const target = this.db.prepare(
+        `SELECT * FROM conversation_messages WHERE conversation_id = ? AND id = ?`,
+      ).get(conversationId, safeMessageId) as MessageRow | undefined;
+      if (!target) throw new Error('消息不存在');
+      if (target.sender_type !== 'agent') throw new Error('只能重新生成 Agent 消息');
+
+      const trigger = this.db.prepare(
+        `SELECT * FROM conversation_messages
+         WHERE conversation_id = ? AND sender_type = 'human' AND sequence < ?
+         ORDER BY sequence DESC
+         LIMIT 1`,
+      ).get(conversationId, target.sequence) as MessageRow | undefined;
+      if (!trigger) throw new Error('找不到用于重新生成的用户消息');
+
+      this.db.prepare(
+        `DELETE FROM conversation_messages WHERE conversation_id = ? AND sequence >= ?`,
+      ).run(conversationId, target.sequence);
+      const queued = this.db.prepare(
+        `UPDATE conversation_deliveries
+         SET status = 'pending', batch_id = NULL, processed_at = NULL, error = NULL
+         WHERE conversation_id = ? AND message_id = ? AND agent_id = ?`,
+      ).run(conversationId, trigger.id, target.sender_id);
+      if (queued.changes !== 1) throw new Error('无法重新排队 Agent 回复');
+
+      this.db.prepare(
+        `UPDATE conversations
+         SET paused = CASE WHEN pause_reason IN ('limit', 'scheduler') THEN 0 ELSE paused END,
+             pause_reason = CASE WHEN pause_reason IN ('limit', 'scheduler') THEN NULL ELSE pause_reason END,
+             last_read_sequence = MIN(last_read_sequence, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(Math.max(0, target.sequence - 1), Date.now(), conversationId);
+      return fromMessageRow(trigger);
+    });
+    const triggerMessage = regenerate();
+    return {
+      triggerMessage,
+      messages: this.listMessages(conversationId, { limit: MAX_LIMIT }),
+    };
+  }
+
+  appendHumanMessageAndResumeAutomaticPause(
     input: AppendConversationMessageInput,
-  ): { message: ConversationMessage; resumedFromLimit: boolean } {
+  ): { message: ConversationMessage; resumedFromAutomaticPause: boolean } {
     if (input.senderType !== 'human') {
       throw new Error('自动恢复入口只接受人类消息');
     }
     const commit = this.db.transaction(() => {
       const conversationId = requireSafeId(input.conversationId, '会话 id');
       const before = this.requireConversation(conversationId);
-      const resumedFromLimit =
+      const resumedFromAutomaticPause =
         before.kind === 'group'
         && before.paused
-        && before.pauseReason === 'limit';
+        && (before.pauseReason === 'limit' || before.pauseReason === 'scheduler');
       const message = this.appendMessageInTransaction(input);
-      if (resumedFromLimit) {
+      if (resumedFromAutomaticPause) {
         const resumed = this.db.prepare(
           `UPDATE conversations
            SET paused = 0, pause_reason = NULL, updated_at = ?
-           WHERE id = ? AND paused = 1 AND pause_reason = 'limit'`,
+           WHERE id = ? AND paused = 1 AND pause_reason IN ('limit', 'scheduler')`,
         ).run(Date.now(), conversationId);
         if (resumed.changes !== 1) throw new Error('会话自动恢复失败');
       }
-      return { message, resumedFromLimit };
+      return { message, resumedFromAutomaticPause };
     });
     return commit();
   }
@@ -786,8 +931,8 @@ export class ConversationRepo {
     this.db.prepare(
       `INSERT INTO conversation_messages (
         id, conversation_id, sequence, sender_id, sender_type, content, mentions,
-        protection_boundary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        attachments, protection_boundary, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       messageId,
       conversationId,
@@ -796,6 +941,7 @@ export class ConversationRepo {
       input.senderType,
       input.content.trim(),
       JSON.stringify(mentions),
+      JSON.stringify(input.attachments ?? []),
       input.protectionBoundary ?? null,
       now,
     );

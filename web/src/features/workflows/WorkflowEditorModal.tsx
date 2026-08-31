@@ -9,7 +9,6 @@ import type { WorkflowGraph } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
 import {
-  type WorkflowProviderOption,
   type WorkflowAgentOption,
 } from './WorkflowInspector';
 import { WorkflowCanvas } from './WorkflowCanvas';
@@ -18,9 +17,7 @@ interface WorkflowEditorModalProps {
   open: boolean;
   name: string;
   graph: WorkflowGraph;
-  providers: WorkflowProviderOption[];
   agents: WorkflowAgentOption[];
-  providerLabel: (providerId: string, providers?: WorkflowProviderOption[]) => string;
   errors: string[];
   canUndo: boolean;
   canRedo: boolean;
@@ -39,9 +36,7 @@ export function WorkflowEditorModal({
   open,
   name,
   graph,
-  providers,
   agents,
-  providerLabel,
   errors,
   canUndo,
   canRedo,
@@ -115,9 +110,7 @@ export function WorkflowEditorModal({
         </div>
         <WorkflowCanvas
           graph={graph}
-          providers={providers}
           agents={agents}
-          providerLabel={providerLabel}
           errors={errors}
           onChange={onGraphChange}
           onError={onError}

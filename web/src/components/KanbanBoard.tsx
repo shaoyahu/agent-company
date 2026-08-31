@@ -14,7 +14,7 @@
  */
 
 import { useCallback, useEffect, useState, useRef, type ReactNode } from 'react';
-import { Play, FastForward, Send, Circle, CircleDot, Check, AlertOctagon, MessageSquare, X } from 'lucide-react';
+import { Play, FastForward, Send, Circle, CircleDot, Check, AlertOctagon, MessageSquare, X, FolderGit2, ListChecks } from 'lucide-react';
 import { useViewport } from './ui/useViewport';
 import { api, type Project, type Task, type Message } from '../api/client';
 import { MentionTextarea } from '../components/chat/MentionTextarea';
@@ -27,10 +27,23 @@ import { SectionHeader } from './ui/SectionHeader';
 import { useToast } from './ui/Toast';
 import { getProjectStatusMeta } from '../features/projects/projectFilters';
 import {
+  getManagerRuntimeStatusMeta,
+  getPublicManagerTaskSummaries,
+  isManagerProjectMetadata,
+  parseManagerRuntime,
+  transitionManagerReplyLoading,
+  type ManagerRuntimeView,
+  type PublicManagerTaskSummary,
+} from '../features/projects/managerProjectView';
+import {
   fileToProjectAttachment,
   formatAttachmentSize,
   type ProjectAttachment,
 } from '../features/dashboard/attachments';
+import { RepositoryExecutionSettings } from '../features/execution/RepositoryExecutionSettings';
+import { ExecutionReviewPanel } from '../features/execution/ExecutionReviewPanel';
+import { extractParallelIntegrationConflict } from '../features/execution/executionReviewModel';
+import type { SocketEvent } from '../features/messages/conversationEvents';
 
 const PHASES = [
   { id: 'prd', label: '需求', short: 'PRD' },
@@ -42,15 +55,49 @@ const PHASES = [
 
 interface KanbanProps {
   projectId: string;
-  lastEvent?: any;
+  lastEvent?: SocketEvent | null;
   connected: boolean;
+  connectionGeneration: number;
 }
 
-export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
+type ProjectMode = 'creative' | 'solo' | 'manager';
+
+interface ChatPanelProps {
+  projectId: string;
+  messages: Message[];
+  input: string;
+  setInput: (value: string) => void;
+  attachments: ProjectAttachment[];
+  setAttachments: (attachments: ProjectAttachment[]) => void;
+  onSend: () => void;
+  busy: boolean;
+  awaitingReply: boolean;
+  open: boolean;
+  mobile: boolean;
+  solo?: boolean;
+  alwaysOpen?: boolean;
+  onToggle: () => void;
+  agents: Array<{
+    id: string;
+    name?: string;
+    role: string;
+    avatar?: string;
+    department: string;
+  }>;
+}
+
+export function KanbanBoard({
+  projectId,
+  lastEvent,
+  connected,
+  connectionGeneration,
+}: KanbanProps) {
   const [data, setData] = useState<{ project: Project; tasks: Task[]; messages: Message[] } | null>(null);
   const [input, setInput] = useState('');
     const [chatAttachments, setChatAttachments] = useState<ProjectAttachment[]>([]);
   const [busy, setBusy] = useState(false);
+  const [repositorySettingsOpen, setRepositorySettingsOpen] = useState(false);
+  const [executionReviewOpen, setExecutionReviewOpen] = useState(false);
   const [awaitingReply, setAwaitingReply] = useState(false);
   // 缓存所有可用 agent(供 @ autocomplete)— 整个项目生命周期只拿一次
   const [allAgents, setAllAgents] = useState<Array<{ id: string; name?: string; role: string; avatar?: string; department: string }>>([]);
@@ -60,6 +107,7 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
   const [chatOpen, setChatOpen] = useState(!vp.shouldCollapseChat);
   // 标记用户是否主动 toggle 过 — 主动 toggle 后停止跟随视口
   const userToggledRef = useRef(false);
+  const loadedProjectIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (!userToggledRef.current) {
       setChatOpen(!vp.shouldCollapseChat);
@@ -68,6 +116,16 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
 
   const refresh = useCallback(async () => {
     const d = await api.project(projectId);
+    if (isManagerProjectMetadata(d.project.metadata)) {
+      const recover = loadedProjectIdRef.current !== projectId;
+      const runtime = parseManagerRuntime(d.project.metadata);
+      setAwaitingReply(current => transitionManagerReplyLoading(current, {
+        type: 'runtime_observed',
+        runtime,
+        recover,
+      }));
+    }
+    loadedProjectIdRef.current = projectId;
     setData(d);
   }, [projectId]);
 
@@ -95,6 +153,7 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
   useEffect(() => { refresh(); }, [refresh]);
 
   useEffect(() => {
+    loadedProjectIdRef.current = null;
     setAwaitingReply(false);
   }, [projectId]);
 
@@ -111,7 +170,8 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
       && lastEvent.projectId === projectId
       && lastEvent.message?.fromId !== 'boss'
     ) {
-      setAwaitingReply(false);
+      setAwaitingReply(current =>
+        transitionManagerReplyLoading(current, { type: 'manager_message' }));
     }
   }, [lastEvent, projectId, refresh]);
 
@@ -121,11 +181,22 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
 
   const { project, tasks, messages } = data;
   const isSoloProject = project.metadata?.mode === 'solo';
+  const isManagerProject = isManagerProjectMetadata(project.metadata);
+  const managerRuntime = parseManagerRuntime(project.metadata);
+  const managerRuntimeMeta = getManagerRuntimeStatusMeta(managerRuntime.status);
+  const projectMode: ProjectMode = isManagerProject
+    ? 'manager'
+    : isSoloProject
+      ? 'solo'
+      : 'creative';
+  const parallelConflict = extractParallelIntegrationConflict(project.metadata);
 
   const handleSay = async () => {
       if ((!input.trim() && chatAttachments.length === 0) || busy) return;
     setBusy(true);
-    setAwaitingReply(true);
+    setAwaitingReply(current => isManagerProject
+      ? transitionManagerReplyLoading(current, { type: 'send_started' })
+      : true);
     try {
         const content = input.trim() || '请查看附件';
         await api.say(projectId, content, {
@@ -133,10 +204,17 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
         });
       setInput('');
         setChatAttachments([]);
-      refresh();
-      setAwaitingReply(false);
+      if (isManagerProject) {
+        setAwaitingReply(current =>
+          transitionManagerReplyLoading(current, { type: 'send_succeeded' }));
+      } else {
+        setAwaitingReply(false);
+      }
+      void refresh();
     } catch (e: any) {
-      setAwaitingReply(false);
+      setAwaitingReply(current => isManagerProject
+        ? transitionManagerReplyLoading(current, { type: 'send_failed' })
+        : false);
       toast.push({ title: '发送失败', description: e.message, tone: 'danger' });
     } finally {
       setBusy(false);
@@ -195,113 +273,326 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
           </>
         }
         title={project.title}
-        description={project.description || '项目协作看板'}
+        description={project.description || (isManagerProject ? '主理人协作工作台' : '项目协作看板')}
         tags={[
-          { label: isSoloProject ? 'SOLO 模式' : project.status, tone: phaseStatus },
-          { label: isSoloProject ? '连续对话' : `phase · ${phaseLabel}`, tone: 'info' },
+          isManagerProject
+            ? { label: '主理人模式', tone: 'accent' }
+            : { label: isSoloProject ? 'SOLO 模式' : project.status, tone: phaseStatus },
+          isManagerProject
+            ? { label: managerRuntimeMeta.label, tone: managerRuntimeMeta.tone }
+            : { label: isSoloProject ? '连续对话' : `phase · ${phaseLabel}`, tone: 'info' },
         ]}
         live={connected ? 'connected' : 'disconnected'}
-        actions={isSoloProject ? undefined :
-          <>
-            <Button variant="secondary" size="md" onClick={handleTick} loading={busy} icon={<Play size={13} strokeWidth={1.75} />}>
-              Tick 一次
-            </Button>
-            <Button variant="dark" size="md" onClick={handleRunAll} loading={busy} icon={<FastForward size={13} strokeWidth={1.75} />}>
-              跑完所有
-            </Button>
-          </>
-        }
+        actions={ProjectHeaderActions({
+          mode: projectMode,
+          busy,
+          onTick: handleTick,
+          onRunAll: handleRunAll,
+        })}
       />
 
-      <div className={`project-board-layout${isSoloProject ? ' project-board-layout--solo' : ''}`}>
-        {/* Kanban */}
-        {!isSoloProject && (
-        <div className="project-board-main">
-          {/* Phase 进度条 */}
-          <PhaseProgress current={project.phase} status={project.status} compact={vp.isNarrow} />
+      <div className="project-board-tools">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => setRepositorySettingsOpen(true)}
+          icon={<FolderGit2 size={13} strokeWidth={1.75} />}
+        >
+          代码仓库
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          title="查看运行审查"
+          onClick={() => setExecutionReviewOpen(true)}
+          icon={<ListChecks size={13} strokeWidth={1.75} />}
+        >
+          运行审查
+        </Button>
+      </div>
 
-          {/* Kanban 列 */}
-          <div style={{ marginTop: 20 }}>
-            <div
-              style={{
-                fontSize: 11,
-                fontWeight: 600,
-                color: 'var(--subtle)',
-                fontFamily: 'var(--font-mono)',
-                letterSpacing: '0.04em',
-                textTransform: 'uppercase',
-                marginBottom: 10,
-              }}
-            >
-              任务 · {tasks.length}
-            </div>
-            <div
-              className="project-board-columns"
-              style={{
-                display: 'grid',
-                // 4 列始终(auto-fill + 0 minmax),让 grid 自己等分剩余宽度
-                // 极窄屏(<640)退化为 1 列,避免卡片被挤到无法读
-                gridTemplateColumns: vp.isNarrow
-                  ? 'minmax(0, 1fr)'
-                  : 'repeat(4, minmax(0, 1fr))',
-                gap: 8,
-              }}
-            >
-              <Column
-                title="待办"
-                icon={<Circle size={12} strokeWidth={1.75} />}
-                tone="neutral"
-                count={tasks.filter(t => t.status === 'pending').length}
-                tasks={tasks.filter(t => t.status === 'pending')}
-              />
-              <Column
-                title="进行中"
-                icon={<CircleDot size={12} strokeWidth={1.75} />}
-                tone="warn"
-                count={tasks.filter(t => t.status === 'running').length}
-                tasks={tasks.filter(t => t.status === 'running')}
-              />
-              <Column
-                title="完成"
-                icon={<Check size={12} strokeWidth={2} />}
-                tone="ok"
-                count={tasks.filter(t => t.status === 'done').length}
-                tasks={tasks.filter(t => t.status === 'done')}
-              />
-              <Column
-                title="失败"
-                icon={<AlertOctagon size={12} strokeWidth={1.75} />}
-                tone="danger"
-                count={tasks.filter(t => t.status === 'failed' || t.status === 'blocked').length}
-                tasks={tasks.filter(t => t.status === 'failed' || t.status === 'blocked')}
-              />
+      {parallelConflict && (
+        <section
+          aria-label="并行汇合冲突"
+          style={{
+            border: '1px solid var(--danger)',
+            borderRadius: 'var(--ui-radius)',
+            background: 'color-mix(in srgb, var(--danger) 8%, var(--surface))',
+            padding: 12,
+            marginBottom: 12,
+            display: 'grid',
+            gap: 8,
+            overflowWrap: 'anywhere',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Tag tone="danger" size="xs">并行汇合冲突</Tag>
+            <strong>{parallelConflict.sourceHandle}</strong>
+            <span style={{ color: 'var(--muted)' }}>节点：{parallelConflict.joinNodeId}</span>
+          </div>
+          <div style={{ color: 'var(--text)' }}>{parallelConflict.error}</div>
+          <div style={{ display: 'grid', gap: 4, color: 'var(--muted)', fontSize: 12 }}>
+            <span>集成分支：<code>{parallelConflict.managedBranch}</code></span>
+            <span>集成 worktree：<code>{parallelConflict.worktreePath}</code></span>
+          </div>
+        </section>
+      )}
+
+      <ProjectWorkspace
+        mode={projectMode}
+        runtime={managerRuntime}
+        tasks={tasks}
+        chatProps={{
+          projectId,
+          messages,
+          input,
+          setInput,
+          attachments: chatAttachments,
+          setAttachments: setChatAttachments,
+          onSend: handleSay,
+          busy,
+          awaitingReply,
+          open: chatOpen,
+          mobile: vp.isNarrow,
+          agents: allAgents,
+          onToggle: () => {
+            userToggledRef.current = true;
+            setChatOpen(open => !open);
+          },
+        }}
+        kanban={
+          <div className="project-board-main">
+            {/* Phase 进度条 */}
+            <PhaseProgress current={project.phase} status={project.status} compact={vp.isNarrow} />
+
+            {/* Kanban 列 */}
+            <div style={{ marginTop: 20 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: 'var(--subtle)',
+                  fontFamily: 'var(--font-mono)',
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
+                  marginBottom: 10,
+                }}
+              >
+                任务 · {tasks.length}
+              </div>
+              <div
+                className="project-board-columns"
+                style={{
+                  display: 'grid',
+                  // 4 列始终(auto-fill + 0 minmax),让 grid 自己等分剩余宽度
+                  // 极窄屏(<640)退化为 1 列,避免卡片被挤到无法读
+                  gridTemplateColumns: vp.isNarrow
+                    ? 'minmax(0, 1fr)'
+                    : 'repeat(4, minmax(0, 1fr))',
+                  gap: 8,
+                }}
+              >
+                <Column
+                  title="待办"
+                  icon={<Circle size={12} strokeWidth={1.75} />}
+                  tone="neutral"
+                  count={tasks.filter(t => t.status === 'pending').length}
+                  tasks={tasks.filter(t => t.status === 'pending')}
+                />
+                <Column
+                  title="进行中"
+                  icon={<CircleDot size={12} strokeWidth={1.75} />}
+                  tone="warn"
+                  count={tasks.filter(t => t.status === 'running').length}
+                  tasks={tasks.filter(t => t.status === 'running')}
+                />
+                <Column
+                  title="完成"
+                  icon={<Check size={12} strokeWidth={2} />}
+                  tone="ok"
+                  count={tasks.filter(t => t.status === 'done').length}
+                  tasks={tasks.filter(t => t.status === 'done')}
+                />
+                <Column
+                  title="失败"
+                  icon={<AlertOctagon size={12} strokeWidth={1.75} />}
+                  tone="danger"
+                  count={tasks.filter(t => t.status === 'failed' || t.status === 'blocked').length}
+                  tasks={tasks.filter(t => t.status === 'failed' || t.status === 'blocked')}
+                />
+              </div>
             </div>
           </div>
-        </div>
-        )}
-
-        {/* 聊天面板 — 响应式:窄屏默认折叠成 40px 侧边条 */}
-        <ChatPanel
-          projectId={projectId}
-          messages={messages}
-          input={input}
-          setInput={setInput}
-            attachments={chatAttachments}
-            setAttachments={setChatAttachments}
-          onSend={handleSay}
-          busy={busy}
-          awaitingReply={awaitingReply}
-          open={chatOpen}
-          mobile={vp.isNarrow}
-          agents={allAgents}
-          solo={isSoloProject}
-          onToggle={() => {
-            userToggledRef.current = true;
-            setChatOpen(o => !o);
-          }}
-        />
-      </div>
+        }
+      />
+      <RepositoryExecutionSettings
+        open={repositorySettingsOpen}
+        projectId={projectId}
+        onClose={() => setRepositorySettingsOpen(false)}
+      />
+      <ExecutionReviewPanel
+        open={executionReviewOpen}
+        projectId={projectId}
+        projectTitle={project.title}
+        agents={allAgents}
+        lastEvent={lastEvent}
+        connectionGeneration={connectionGeneration}
+        onClose={() => setExecutionReviewOpen(false)}
+      />
     </div>
+  );
+}
+
+export function ProjectHeaderActions({
+  mode,
+  busy,
+  onTick,
+  onRunAll,
+}: {
+  mode: ProjectMode;
+  busy: boolean;
+  onTick: () => void;
+  onRunAll: () => void;
+}) {
+  if (mode !== 'creative') return null;
+  return (
+    <>
+      <Button
+        variant="secondary"
+        size="md"
+        onClick={onTick}
+        loading={busy}
+        icon={<Play size={13} strokeWidth={1.75} />}
+      >
+        Tick 一次
+      </Button>
+      <Button
+        variant="dark"
+        size="md"
+        onClick={onRunAll}
+        loading={busy}
+        icon={<FastForward size={13} strokeWidth={1.75} />}
+      >
+        跑完所有
+      </Button>
+    </>
+  );
+}
+
+export function ProjectWorkspace({
+  mode,
+  runtime,
+  tasks,
+  chatProps,
+  kanban,
+}: {
+  mode: ProjectMode;
+  runtime: ManagerRuntimeView;
+  tasks: unknown;
+  chatProps: Omit<ChatPanelProps, 'solo' | 'alwaysOpen'>;
+  kanban?: ReactNode;
+}) {
+  const managerTasks = mode === 'manager'
+    ? getPublicManagerTaskSummaries(tasks)
+    : [];
+
+  return (
+    <div
+      className={[
+        'project-board-layout',
+        mode === 'solo' ? 'project-board-layout--solo' : '',
+        mode === 'manager' ? 'project-board-layout--manager' : '',
+      ].filter(Boolean).join(' ')}
+    >
+      {mode === 'creative' && kanban}
+      {mode === 'manager' && (
+        <ManagerRuntimeStrip runtime={runtime} tasks={managerTasks} />
+      )}
+      <ChatPanel
+        {...chatProps}
+        solo={mode === 'solo'}
+        alwaysOpen={mode === 'manager'}
+      />
+      {mode === 'manager' && <ManagerTaskSummary tasks={managerTasks} />}
+    </div>
+  );
+}
+
+function ManagerRuntimeStrip({
+  runtime,
+  tasks,
+}: {
+  runtime: ManagerRuntimeView;
+  tasks: PublicManagerTaskSummary[];
+}) {
+  const statusMeta = getManagerRuntimeStatusMeta(runtime.status);
+  const completedCount = tasks.filter(task => task.status === 'done').length;
+  const activeCount = tasks.filter(task => task.status === 'running').length;
+
+  return (
+    <section
+      className={`manager-runtime-strip manager-runtime-strip--${statusMeta.tone}`}
+      aria-label="主理人运行状态"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="manager-runtime-strip__primary">
+        <span className="manager-runtime-strip__eyebrow">运行状态</span>
+        <Tag tone={statusMeta.tone} size="xs" dot>{statusMeta.label}</Tag>
+      </div>
+      <div className="manager-runtime-strip__facts" aria-label="任务进度">
+        <span>任务 {tasks.length}</span>
+        <span>进行 {activeCount}</span>
+        <span>完成 {completedCount}</span>
+        {runtime.revision > 0 && <span>轮次 {runtime.revision}</span>}
+      </div>
+      {runtime.pendingUserInput && (
+        <span className="manager-runtime-strip__notice">
+          有新的用户输入待处理
+        </span>
+      )}
+      {runtime.lastError && (
+        <span className="manager-runtime-strip__error" role="alert">
+          <AlertOctagon size={13} strokeWidth={1.75} aria-hidden="true" />
+          <span>{runtime.lastError}</span>
+        </span>
+      )}
+    </section>
+  );
+}
+
+function ManagerTaskSummary({ tasks }: { tasks: PublicManagerTaskSummary[] }) {
+  const completedCount = tasks.filter(task => task.status === 'done').length;
+
+  return (
+    <details className="manager-task-summary">
+      <summary className="manager-task-summary__trigger">
+        <span className="manager-task-summary__title">执行任务</span>
+        <Tag tone="neutral" size="xs" mono>{tasks.length}</Tag>
+        <span className="manager-task-summary__progress">
+          已完成 {completedCount}/{tasks.length}
+        </span>
+      </summary>
+      {tasks.length === 0 ? (
+        <div className="manager-task-summary__empty">主理人尚未分派执行任务</div>
+      ) : (
+        <div className="manager-task-summary__list" role="list">
+          {tasks.map((task, index) => (
+            <div
+              className="manager-task-summary__row"
+              role="listitem"
+              key={`${task.title}-${task.assignee}-${index}`}
+            >
+              <strong>{task.title}</strong>
+              <span className="manager-task-summary__assignee">{task.assignee}</span>
+              <Tag tone={task.tone} size="xs">{task.statusLabel}</Tag>
+            </div>
+          ))}
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -588,24 +879,10 @@ function ChatPanel({
   open,
   mobile,
   solo,
+  alwaysOpen,
   onToggle,
   agents,
-}: {
-  projectId: string;
-  messages: Message[];
-  input: string;
-  setInput: (s: string) => void;
-    attachments: ProjectAttachment[];
-    setAttachments: (attachments: ProjectAttachment[]) => void;
-  onSend: () => void;
-  busy: boolean;
-  awaitingReply: boolean;
-  open: boolean;
-  mobile: boolean;
-  solo?: boolean;
-  onToggle: () => void;
-  agents: Array<{ id: string; name?: string; role: string; avatar?: string; department: string }>;
-}) {
+}: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastConversationMessage = messages
     .filter(m => m.type !== 'system' && m.type !== 'tool')
@@ -645,7 +922,7 @@ function ChatPanel({
   }, [messages.length, showReplyLoading]);
 
   // 折叠态:40px 侧边条 + 垂直写的频道名 + 折叠按钮
-  if (!open) {
+  if (!open && !alwaysOpen) {
     return (
       <div
         className="project-chat-collapsed"
@@ -723,7 +1000,7 @@ function ChatPanel({
 
   return (
     <>
-      {mobile && (
+      {mobile && !alwaysOpen && (
         <button
           className="project-chat-overlay"
           type="button"
@@ -732,9 +1009,13 @@ function ChatPanel({
         />
       )}
       <div
-        className={`project-chat-panel${solo ? ' project-chat-panel--solo' : ''}`}
+        className={[
+          'project-chat-panel',
+          solo ? 'project-chat-panel--solo' : '',
+          alwaysOpen ? 'project-chat-panel--manager' : '',
+        ].filter(Boolean).join(' ')}
         style={{
-        width: 360,
+        width: alwaysOpen ? '100%' : 360,
         flexShrink: 0,
         borderLeft: '1px solid var(--line)',
         background: 'var(--surface)',
@@ -766,34 +1047,38 @@ function ChatPanel({
           }}
         >
           <span style={{ color: 'var(--accent-2)' }}>◆</span>
-          <span style={{ color: 'var(--text-2)', fontWeight: 600, fontFamily: 'var(--font-body)', fontSize: 13 }}>协作</span>
+          <span style={{ color: 'var(--text-2)', fontWeight: 600, fontFamily: 'var(--font-body)', fontSize: 13 }}>
+            {alwaysOpen ? '主理人对话' : '协作'}
+          </span>
           <span style={{ color: 'var(--faint)' }}>·</span>
-          <span>#general</span>
+          <span>{alwaysOpen ? '#manager' : '#general'}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <Tag tone="neutral" size="xs" mono>{messages.length} 条</Tag>
-          <button
-            onClick={onToggle}
-            title="收起协作面板"
-            style={{
-              width: 22,
-              height: 22,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              background: 'transparent',
-              border: 'none',
-              borderRadius: 'var(--ui-radius)',
-              color: 'var(--subtle)',
-              fontSize: 12,
-              cursor: 'pointer',
-              fontFamily: 'var(--font-mono)',
-            }}
-            onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface-2)')}
-            onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}
-          >
-            ▸
-          </button>
+          {!alwaysOpen && (
+            <button
+              onClick={onToggle}
+              title="收起协作面板"
+              style={{
+                width: 22,
+                height: 22,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'transparent',
+                border: 'none',
+                borderRadius: 'var(--ui-radius)',
+                color: 'var(--subtle)',
+                fontSize: 12,
+                cursor: 'pointer',
+                fontFamily: 'var(--font-mono)',
+              }}
+              onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface-2)')}
+              onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}
+            >
+              ▸
+            </button>
+          )}
         </div>
       </div>
 
@@ -996,6 +1281,8 @@ function MessageBubble({ msg }: { msg: Message }) {
 function MessageLoadingBubble() {
   return (
     <div
+      role="status"
+      aria-live="polite"
       style={{
         background: 'var(--canvas)',
         border: '1px solid var(--line-soft)',

@@ -69,10 +69,10 @@ test('选择 Trae CLI 应用已验证的完整预设', () => {
 
 test('已识别 CLI 应用可直接运行的推荐配置', () => {
   const cases = [
-    { id: 'claude-code', label: 'Claude Code', executable: 'claude', preset: 'claude', args: /-p \{prompt:q\}/, models: ['default'] },
+    { id: 'claude-code', label: 'Claude Code', executable: 'claude', preset: 'claude', args: /-p \{prompt:q\}/, models: [], modelsCommand: '/model', parserType: 'regex' },
     { id: 'codex-cli', label: 'Codex CLI', executable: 'codex', preset: 'codex', args: /exec .*{prompt:q}/, models: ['default'] },
     { id: 'gemini-cli', label: 'Gemini CLI', executable: 'gemini', preset: 'gemini', args: /-p \{prompt:q\} --model \{model\}/, models: ['auto', 'pro', 'flash', 'flash-lite'] },
-    { id: 'opencode', label: 'OpenCode', executable: 'opencode', preset: 'opencode', args: /run \{prompt:q\}/, models: ['default'] },
+    { id: 'opencode', label: 'OpenCode', executable: 'opencode', preset: 'opencode', args: /run \{prompt:q\}/, models: [], modelsCommand: 'models', parserType: 'lines' },
   ] as const;
 
   for (const item of cases) {
@@ -84,9 +84,41 @@ test('已识别 CLI 应用可直接运行的推荐配置', () => {
     assert.equal(selected.name, item.id);
     assert.match(selected.config.argsTemplate, item.args);
     assert.deepEqual(selected.config.staticModels, item.models);
-    assert.equal(selected.config.modelsCommand, '');
+    assert.equal(selected.config.modelsCommand, 'modelsCommand' in item ? item.modelsCommand : '');
+    if ('parserType' in item) {
+      assert.equal(selected.config.modelsParser.type, item.parserType);
+    }
     assert.equal(selected.config.stdinTemplate, '');
   }
+});
+
+test('Claude Code 预设从 slash 指令说明文本提取模型名', () => {
+  const selected = applyDiscoveredCli({
+    id: 'claude-code',
+    label: 'Claude Code',
+    executable: 'claude',
+    path: '/usr/local/bin/claude',
+    preset: 'claude',
+  });
+
+  assert.deepEqual(selected.config.staticModels, []);
+  assert.equal(selected.config.modelsCommand, '/model');
+  assert.equal(selected.config.modelsParser.type, 'regex');
+  assert.match(selected.config.modelsParser.type === 'regex' ? selected.config.modelsParser.pattern : '', /Available/);
+});
+
+test('OpenCode 预设使用非交互 models 命令探测模型', () => {
+  const selected = applyDiscoveredCli({
+    id: 'opencode',
+    label: 'OpenCode',
+    executable: 'opencode',
+    path: '/usr/local/bin/opencode',
+    preset: 'opencode',
+  });
+
+  assert.deepEqual(selected.config.staticModels, []);
+  assert.equal(selected.config.modelsCommand, 'models');
+  assert.deepEqual(selected.config.modelsParser, { type: 'lines' });
 });
 
 test('本机 CLI 快速选择对 hostile input 安全兜底', () => {

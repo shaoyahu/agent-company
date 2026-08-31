@@ -22,6 +22,7 @@ export interface LLMMessage {
 
 export type ContentBlock =
   | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean };
 

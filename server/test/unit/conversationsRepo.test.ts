@@ -215,6 +215,64 @@ test('list 摘要包含每个会话最后一条消息', () => {
   assert.deepEqual(summary?.lastMessage, latest);
 });
 
+test('回退用户消息会原子删除该消息及后续历史', () => {
+  const direct = createDirect();
+  repo.appendMessage(humanMessage(direct.id, 'human-1', '保留'));
+  repo.appendMessage(agentMessage(direct.id, 'agent-a', 'agent-1'));
+  repo.appendMessage(humanMessage(direct.id, 'human-2', '放回输入框'));
+  repo.appendMessage(agentMessage(direct.id, 'agent-a', 'agent-2'));
+
+  const result = repo.rollbackHumanMessage(direct.id, 'human-2');
+
+  assert.equal(result.rolledBackMessage.id, 'human-2');
+  assert.deepEqual(result.messages.map((message) => message.id), ['human-1', 'agent-1']);
+  assert.deepEqual(repo.listMessages(direct.id).map((message) => message.id), [
+    'human-1',
+    'agent-1',
+  ]);
+  assert.throws(
+    () => repo.rollbackHumanMessage(direct.id, 'agent-1'),
+    /只能回退用户消息/,
+  );
+});
+
+test('重新生成会删除目标 Agent 消息及后续历史并重新排队原用户消息', () => {
+  const direct = createDirect();
+  repo.appendMessage(humanMessage(direct.id, 'human-1', '第一轮'));
+  repo.claimPending(direct.id, 'agent-a', 'batch-1');
+  repo.appendAgentReplyAndCompleteBatch({
+    id: 'agent-1',
+    batchId: 'batch-1',
+    conversationId: direct.id,
+    agentId: 'agent-a',
+    content: '第一轮回答',
+  });
+  repo.appendMessage(humanMessage(direct.id, 'human-2', '第二轮'));
+  repo.claimPending(direct.id, 'agent-a', 'batch-2');
+  repo.appendAgentReplyAndCompleteBatch({
+    id: 'agent-2',
+    batchId: 'batch-2',
+    conversationId: direct.id,
+    agentId: 'agent-a',
+    content: '第二轮回答',
+  });
+  repo.appendMessage(humanMessage(direct.id, 'human-3', '后续内容'));
+
+  const result = repo.regenerateAgentMessage(direct.id, 'agent-2');
+
+  assert.equal(result.triggerMessage.id, 'human-2');
+  assert.deepEqual(result.messages.map((message) => message.id), [
+    'human-1',
+    'agent-1',
+    'human-2',
+  ]);
+  assert.equal(repo.hasPending(direct.id, 'agent-a'), true);
+  assert.throws(
+    () => repo.regenerateAgentMessage(direct.id, 'human-2'),
+    /只能重新生成 Agent 消息/,
+  );
+});
+
 test('list 摘要包含置顶、免打扰和按 Agent 消息计算的未读数', () => {
   const normal = createDirect('direct-normal', 'agent-a');
   const pinned = createDirect('direct-pinned', 'agent-b');
@@ -307,7 +365,20 @@ test('群聊持久化隐藏调度器配置，私聊默认不启用调度器', ()
   assert.equal(byLlm.schedulerMode, 'llm');
   assert.equal(byLlm.schedulerLlm, 'llm-main');
   assert.equal(byLlm.schedulerAgentId, undefined);
+  assert.equal(byLlm.schedulerPrompt, undefined);
   assert.equal(repo.get(byLlm.id)?.schedulerLlm, 'llm-main');
+
+  const byLlmWithPrompt = repo.create({
+    id: 'group-scheduler-prompt',
+    kind: 'group',
+    title: '自定义调度提示词',
+    agentIds: ['agent-a', 'agent-b'],
+    schedulerMode: 'llm',
+    schedulerLlm: 'llm-main',
+    schedulerPrompt: '只在所有观点已充分表达后才停止。',
+  });
+  assert.equal(byLlmWithPrompt.schedulerPrompt, '只在所有观点已充分表达后才停止。');
+  assert.equal(repo.get(byLlmWithPrompt.id)?.schedulerPrompt, '只在所有观点已充分表达后才停止。');
 
   const byAgent = repo.create({
     id: 'group-scheduler-agent',
@@ -320,6 +391,7 @@ test('群聊持久化隐藏调度器配置，私聊默认不启用调度器', ()
   assert.equal(byAgent.schedulerMode, 'agent');
   assert.equal(byAgent.schedulerAgentId, 'agent-c');
   assert.equal(byAgent.schedulerLlm, undefined);
+  assert.equal(byAgent.schedulerPrompt, undefined);
 
   assert.throws(() => repo.create({
     id: 'group-scheduler-bad-llm',
@@ -335,6 +407,15 @@ test('群聊持久化隐藏调度器配置，私聊默认不启用调度器', ()
     agentIds: ['agent-a', 'agent-b'],
     schedulerMode: 'agent',
   }), /调度器 Agent/);
+  assert.throws(() => repo.create({
+    id: 'group-scheduler-agent-prompt',
+    kind: 'group',
+    title: 'Agent 调度器提示词',
+    agentIds: ['agent-a', 'agent-b'],
+    schedulerMode: 'agent',
+    schedulerAgentId: 'agent-c',
+    schedulerPrompt: '不应允许',
+  }), /不能配置调度器 LLM 或提示词/);
 });
 
 test('会话标题和头像可持久化更新并拒绝非法输入', () => {
@@ -425,7 +506,7 @@ test('limit 暂停和 guard 消息原子提交，guard 插入失败时全部回�
   assert.deepEqual(repo.listMessages(conversation.id), [committed.message]);
 });
 
-test('人类消息、投递和 limit 自动恢复原子提交，失败后可无重复重试', () => {
+test('人类消息、投递和自动暂停恢复原子提交，失败后可无重复重试', () => {
   const conversation = createGroup();
   repo.setConversationPaused(conversation.id, true, 'limit');
   const db = getDB();
@@ -441,7 +522,7 @@ test('人类消息、投递和 limit 自动恢复原子提交，失败后可无�
 
   try {
     assert.throws(
-      () => repo.appendHumanMessageAndResumeLimit(input),
+      () => repo.appendHumanMessageAndResumeAutomaticPause(input),
       /模拟 limit 自动恢复失败/,
     );
     assert.deepEqual(repo.listMessages(conversation.id), []);
@@ -458,8 +539,8 @@ test('人类消息、投递和 limit 自动恢复原子提交，失败后可无�
     db.exec(`DROP TRIGGER fail_limit_auto_resume`);
   }
 
-  const committed = repo.appendHumanMessageAndResumeLimit(input);
-  assert.equal(committed.resumedFromLimit, true);
+  const committed = repo.appendHumanMessageAndResumeAutomaticPause(input);
+  assert.equal(committed.resumedFromAutomaticPause, true);
   assert.equal(committed.message.id, input.id);
   assert.equal(repo.get(conversation.id)?.paused, false);
   assert.equal(repo.get(conversation.id)?.pauseReason, undefined);
@@ -481,14 +562,29 @@ test('人类消息、投递和 limit 自动恢复原子提交，失败后可无�
   );
 });
 
+test('人类消息会解除 scheduler 自动暂停并开启下一轮投递', () => {
+  const conversation = createGroup();
+  repo.setConversationPaused(conversation.id, true, 'scheduler');
+
+  const committed = repo.appendHumanMessageAndResumeAutomaticPause(
+    humanMessage(conversation.id, 'human-scheduler-resume', '开始新话题'),
+  );
+
+  assert.equal(committed.resumedFromAutomaticPause, true);
+  assert.equal(repo.get(conversation.id)?.paused, false);
+  assert.equal(repo.get(conversation.id)?.pauseReason, undefined);
+  assert.equal(repo.hasPending(conversation.id, 'agent-a'), true);
+  assert.equal(repo.hasPending(conversation.id, 'agent-b'), true);
+});
+
 test('人类消息原子入口不解除 manual 暂停', () => {
   const conversation = createGroup();
   repo.setConversationPaused(conversation.id, true, 'manual');
-  const committed = repo.appendHumanMessageAndResumeLimit(
+  const committed = repo.appendHumanMessageAndResumeAutomaticPause(
     humanMessage(conversation.id, 'human-manual-paused'),
   );
 
-  assert.equal(committed.resumedFromLimit, false);
+  assert.equal(committed.resumedFromAutomaticPause, false);
   assert.equal(repo.get(conversation.id)?.paused, true);
   assert.equal(repo.get(conversation.id)?.pauseReason, 'manual');
   assert.equal(repo.hasPending(conversation.id, 'agent-a'), true);

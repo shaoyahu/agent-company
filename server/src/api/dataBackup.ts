@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  lstatSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import {
 import { dirname, join, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { getDB, getDBPath } from '../store/db.js';
+import { WorkflowRepo } from '../store/workflows.js';
 import { getProjectSkillsRoot, getSkillsRoot } from '../skills/scanner.js';
 import { assertPathWithin, assertValidSkillName } from '../utils/validateSkillName.js';
 import { createZip, readZip, type ZipEntry, type ZipEntryInput } from '../utils/zipArchive.js';
@@ -79,6 +81,9 @@ function collectFiles(root: string, currentDir: string, prefix: 'skills/user' | 
       throw new Error(`非法 skill 文件名: ${dirent.name}`);
     }
     const fullPath = join(currentDir, dirent.name);
+    if (dirent.isSymbolicLink() || lstatSync(fullPath).isSymbolicLink()) {
+      throw new Error(`技能备份不能包含符号链接: ${fullPath}`);
+    }
     if (dirent.isDirectory()) {
       out.push(...collectFiles(root, fullPath, prefix));
       continue;
@@ -95,10 +100,16 @@ function collectFiles(root: string, currentDir: string, prefix: 'skills/user' | 
 
 function collectSkillEntries(root: string, prefix: 'skills/user' | 'skills/project'): ZipEntryInput[] {
   if (!existsSync(root)) return [];
+  if (lstatSync(root).isSymbolicLink()) {
+    throw new Error(`技能根目录不能是符号链接: ${root}`);
+  }
   const entries: ZipEntryInput[] = [];
   for (const skillName of readdirSync(root)) {
     assertValidSkillName(skillName);
     const skillDir = assertPathWithin(skillName, root);
+    if (lstatSync(skillDir).isSymbolicLink()) {
+      throw new Error(`技能备份不能包含符号链接: ${skillDir}`);
+    }
     const skillMd = join(skillDir, 'SKILL.md');
     if (!existsSync(skillMd)) continue;
     entries.push(...collectFiles(root, skillDir, prefix));
@@ -169,8 +180,23 @@ function insertRows(tables: Record<string, Record<string, unknown>[]>): Record<s
     if (rows.length === 0) continue;
     const columns = Object.keys(rows[0]!);
     if (columns.length === 0) continue;
+    const validColumns = new Set(
+      (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (columns.some((column) => !validColumns.has(column))) {
+      throw new Error(`备份表 ${table} 包含非法列`);
+    }
+    const expectedColumns = new Set(columns);
+    if (rows.some((row) => {
+      const rowColumns = Object.keys(row);
+      return rowColumns.length !== expectedColumns.size
+        || rowColumns.some((column) => !expectedColumns.has(column));
+    })) {
+      throw new Error(`备份表 ${table} 的各行列必须一致`);
+    }
     const placeholders = columns.map(() => '?').join(', ');
-    const stmt = db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`);
+    const identifiers = columns.map((column) => `"${column}"`).join(', ');
+    const stmt = db.prepare(`INSERT INTO ${table} (${identifiers}) VALUES (${placeholders})`);
     for (const row of rows) {
       stmt.run(columns.map((column) => row[column]));
     }
@@ -300,7 +326,7 @@ export function importBackup(input: {
   const tables = validateTables(parseJsonEntry(entries, 'database.json'));
 
   const staged = stageSkills(input.companyRoot, entries);
-  const backupPath = input.createSafetyBackup === false ? '' : createSafetyBackup(input.companyRoot);
+  const backupPath = input.createSafetyBackup === true ? createSafetyBackup(input.companyRoot) : '';
   try {
     const transaction = getDB().transaction(() => {
       clearTables();
@@ -318,11 +344,13 @@ export function importBackup(input: {
 }
 
 export function resetData(input: { companyRoot: string; createSafetyBackup?: boolean }): DataRestoreResult {
-  const backupPath = input.createSafetyBackup === false ? '' : createSafetyBackup(input.companyRoot);
+  const backupPath = input.createSafetyBackup === true ? createSafetyBackup(input.companyRoot) : '';
   const transaction = getDB().transaction(() => {
     clearTables();
     const counts: Record<string, number> = {};
     for (const table of BACKUP_TABLES) counts[table] = 0;
+    new WorkflowRepo().restoreDefaultWorkflow();
+    counts.workflows = 1;
     return counts;
   });
   const tableRows = transaction();

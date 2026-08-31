@@ -94,7 +94,7 @@ test('parseSchedulerDecision 只接受 continue 和 pause_conversation', () => {
   }
 });
 
-test('LLM 调度器按 conversation.schedulerLlm 调 provider 并返回暂停原因', async () => {
+test('LLM 调度器按 conversation.schedulerLlm 调 provider 并使用会话提示词', async () => {
   const requests: ChatRequest[] = [];
   const provider: LLMProvider = {
     id: 'llm-main',
@@ -117,7 +117,10 @@ test('LLM 调度器按 conversation.schedulerLlm 调 provider 并返回暂停原
   }), () => agents);
 
   const decision = await scheduler.decide({
-    conversation,
+    conversation: {
+      ...conversation,
+      schedulerPrompt: '仅在用户问题完全解决后才暂停。',
+    },
     latestAgentMessage,
     history: [latestAgentMessage],
   });
@@ -127,6 +130,7 @@ test('LLM 调度器按 conversation.schedulerLlm 调 provider 并返回暂停原
     reason: '讨论已经收敛，已暂停群聊。',
   });
   assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.messages[0]?.content, '仅在用户问题完全解决后才暂停。');
   assert.match(String(requests[0]!.messages.at(-1)?.content), /架构讨论/);
 });
 

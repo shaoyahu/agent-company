@@ -78,6 +78,37 @@ export function resolvePiProviderId(ourProvider: string, type: LLMProviderType):
   return ourProvider;
 }
 
+/** @internal - exported for testing only */
+export function inferModelInputTypes(model: string): Array<'text' | 'image'> {
+  const normalized = model.toLowerCase();
+  const visionPatterns = [
+    /(?:^|[-_/.:])vl(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])vision(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])visual(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])llava(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])bakllava(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])minicpm-v(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])moondream(?:$|[-_/.:])/,
+    /(?:^|[-_/.:])pixtral(?:$|[-_/.:])/,
+  ];
+  return visionPatterns.some((pattern) => pattern.test(normalized))
+    ? ['text', 'image']
+    : ['text'];
+}
+
+/** @internal - exported for testing only */
+export function effectiveApiKey(apiKey: string | undefined, endpoint: string | undefined): string | undefined {
+  if (apiKey && apiKey.trim()) return apiKey;
+  if (!endpoint) return undefined;
+  try {
+    const { hostname } = new URL(endpoint);
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
+      return 'local';
+    }
+  } catch {}
+  return undefined;
+}
+
 /**
  * JSON Schema → typebox Type 转换器
  * 我们的工具用 JSON Schema,pi-ai 用 typebox
@@ -160,8 +191,12 @@ export function convertMessages(messages: LLMMessage[]): any[] {
       continue;
     }
     if (m.role === 'user') {
-      const text = typeof m.content === 'string' ? m.content : blocksToText(m.content);
-      out.push({ role: 'user', content: text, timestamp: Date.now() });
+      if (Array.isArray(m.content) && m.content.some((block) => block.type === 'image')) {
+        out.push({ role: 'user', content: blocksToPiContent(m.content), timestamp: Date.now() });
+      } else {
+        const text = typeof m.content === 'string' ? m.content : blocksToText(m.content);
+        out.push({ role: 'user', content: text, timestamp: Date.now() });
+      }
     } else if (m.role === 'assistant') {
       const blocks: any[] = [];
       if (typeof m.content === 'string' && m.content) {
@@ -196,11 +231,24 @@ export function convertMessages(messages: LLMMessage[]): any[] {
   return out;
 }
 
+function blocksToPiContent(blocks: ContentBlock[]): any[] {
+  const content: any[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text' && block.text) {
+      content.push({ type: 'text', text: block.text });
+    } else if (block.type === 'image') {
+      content.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+    }
+  }
+  return content;
+}
+
 /** @internal - exported for testing only */
 export function blocksToText(blocks: ContentBlock[]): string {
   return blocks
     .map((b) => {
       if (b.type === 'text') return b.text;
+      if (b.type === 'image') return `[image: ${b.mimeType}]`;
       if (b.type === 'tool_use') return `[tool_use: ${b.name}]`;
       if (b.type === 'tool_result') return `[tool_result: ${b.content}]`;
       return '';
@@ -294,14 +342,15 @@ export function mapStopReason(r: string | undefined): ChatResponse['stopReason']
 export function createEndpointRewriteFetch(endpoint: string): typeof globalThis.fetch {
   // endpoint 是完整 URL,例如 "https://api.example.com/v1/chat/completions"
   // 我们用 origin (scheme + host + port) 作为 base,把 path 拼回去
-  const u: URL = (() => {
-    try {
-      return new URL(endpoint);
-    } catch {
-      // fallback: 把 endpoint 当字符串处理(虽然不合法,但不抛错)
-      return new URL('https://invalid.local/');
-    }
-  })();
+  let u: URL;
+  try {
+    u = new URL(endpoint);
+  } catch {
+    throw new Error('endpoint 必须是合法的绝对 URL');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('endpoint 仅支持 http 或 https URL');
+  }
   const origin = u.origin;
   const pathWithQuery = (u.pathname || '/') + (u.search || '');
   return async (input, init) => {
@@ -407,7 +456,7 @@ export function createPiProvider(opts: {
       baseUrl: opts.endpoint,
       contextWindow: 128000,
       maxTokens: opts.maxTokens ?? 8192,
-      input: ['text'],
+      input: inferModelInputTypes(opts.model),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     } as unknown as PiModel<any>;
   } else {
@@ -418,6 +467,10 @@ export function createPiProvider(opts: {
     // (三方厂商 endpoint 不在 pi-ai catalog 里,但即便命中了内置 model,endpoint 也是用户 Web 配置优先)
     if (opts.endpoint) {
       (piModel as any).baseUrl = opts.endpoint;
+    }
+    const inferredInput = inferModelInputTypes(opts.model);
+    if (inferredInput.includes('image') && !(piModel as any).input?.includes?.('image')) {
+      (piModel as any).input = inferredInput;
     }
   }
 
@@ -437,6 +490,7 @@ export function createPiProvider(opts: {
   const endpointRewriteFetch = opts.endpoint
     ? createEndpointRewriteFetch(opts.endpoint)
     : undefined;
+  const requestApiKey = effectiveApiKey(opts.apiKey, opts.endpoint);
 
   return {
     id: opts.id,
@@ -454,7 +508,7 @@ export function createPiProvider(opts: {
           temperature: request.temperature ?? opts.temperature,
           // 必须显式传 apiKey:pi-ai 不会自动从 env 或 opts 拿,opts.apiKey 才是真实来源
           // env 解析由 pi-ai 内部处理,只要传 apiKey 它就能完成认证
-          apiKey: opts.apiKey,
+          apiKey: requestApiKey,
           // endpoint 启用时,fetch wrapper 在请求发出前改写 URL,
           // 完全绕开 SDK 内部 baseURL + 标准 path 的拼 URL 逻辑
           ...(endpointRewriteFetch ? { fetch: endpointRewriteFetch } : {}),
@@ -507,7 +561,7 @@ export function createPiProvider(opts: {
         const s = GLOBAL_MODELS.stream(piModel as PiModel<any>, context, {
           maxTokens: request.maxTokens ?? opts.maxTokens ?? 8192,
           temperature: request.temperature ?? opts.temperature,
-          apiKey: opts.apiKey,
+          apiKey: requestApiKey,
           ...(endpointRewriteFetch ? { fetch: endpointRewriteFetch } : {}),
         });
         for await (const event of s) {

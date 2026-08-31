@@ -11,18 +11,18 @@ export const DEFAULT_THEME: ThemeId = 'console';
 export const THEMES: readonly ThemeDefinition[] = [
   {
     id: 'console',
-    name: '专业控制台',
-    description: '高信息密度，适合持续监控与批量操作',
+    name: '信号工厂',
+    description: '黑绿工业界面，强调操作状态与执行效率',
   },
   {
     id: 'workspace',
-    name: '明亮工作台',
-    description: '清晰舒展，适合长时间阅读与编辑',
+    name: '账本工作台',
+    description: '暖白纸面与浅色导航，适合阅读、规划和编辑',
   },
   {
     id: 'terminal',
-    name: '深色终端',
-    description: '深色高对比，适合开发与运行监控',
+    name: '夜间指挥塔',
+    description: '深海军蓝监控界面，适合运行观察与夜间工作',
   },
 ] as const;
 

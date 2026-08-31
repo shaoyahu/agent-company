@@ -9,7 +9,7 @@
  */
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tools, BUILTIN_TOOL_NAMES } from '../../src/agent/tools.js';
@@ -122,6 +122,17 @@ test('bash 缺 command 报错', async () => {
   assert.equal(result.success, false);
 });
 
+test('bash 拒绝非有限或超范围 timeout', async () => {
+  for (const invalidTimeout of [-1, 0, Infinity, Number.NaN, 60_001]) {
+    const result = await tools.get('bash')!(
+      { command: 'echo should-not-run', timeout: invalidTimeout },
+      ctx(),
+    );
+    assert.equal(result.success, false);
+    assert.match(result.output, /timeout/);
+  }
+});
+
 test('bash 不继承宿主进程中的敏感环境变量', async () => {
   const name = 'AGENT_COMPANY_TEST_SECRET';
   const previous = process.env[name];
@@ -157,6 +168,24 @@ test('文件工具拒绝工作目录外的相对与绝对路径', async () => {
   await assert.rejects(tools.get('list_files')!({ path: '..' }, ctx()), /工作目录内/);
 });
 
+test('文件工具拒绝通过工作目录内符号链接访问外部文件', async () => {
+  const outside = join(tmpdir(), `agent-co-tools-outside-${Date.now()}.txt`);
+  const link = join(cwd, 'outside-link.txt');
+  writeFileSync(outside, '外部内容');
+  symlinkSync(outside, link);
+  try {
+    await assert.rejects(tools.get('read')!({ path: 'outside-link.txt' }, ctx()), /符号链接/);
+    await assert.rejects(
+      tools.get('write')!({ path: 'outside-link.txt', content: '不应写入' }, ctx()),
+      /符号链接/,
+    );
+    assert.equal(readFileSync(outside, 'utf8'), '外部内容');
+  } finally {
+    rmSync(link, { force: true });
+    rmSync(outside, { force: true });
+  }
+});
+
 test('read 目录返文件列表', async () => {
   const result = await tools.get('read')!({ path: '.' }, ctx());
   assert.equal(result.success, true);
@@ -169,6 +198,21 @@ test('read start/end 切片', async () => {
   assert.equal(result.success, true);
   assert.ok(result.output.includes('line 2'));
   assert.ok(!result.output.includes('hello world'), 'start=1 应跳过第一行');
+});
+
+test('read 拒绝非法行号范围', async () => {
+  for (const input of [
+    { start: -1 },
+    { start: 1.5 },
+    { start: Infinity },
+    { end: -1 },
+    { end: Number.NaN },
+    { start: 2, end: 1 },
+  ]) {
+    const result = await tools.get('read')!({ path: 'hello.txt', ...input }, ctx());
+    assert.equal(result.success, false);
+    assert.match(result.output, /start|end/);
+  }
 });
 
 // =================== write ===================
@@ -253,6 +297,29 @@ test('glob 无匹配返 (no matches)', async () => {
   assert.equal(result.output, '(no matches)');
 });
 
+test('glob 拒绝工作目录外的绝对路径和回退路径', async () => {
+  for (const pattern of ['../*', '/tmp/*', 'sub/../../*']) {
+    const result = await tools.get('glob')!({ pattern }, ctx());
+    assert.equal(result.success, false);
+    assert.match(result.output, /工作目录/);
+  }
+});
+
+test('glob 拒绝通过工作目录内符号链接匹配外部文件', async () => {
+  const outside = mkdtempSync(join(tmpdir(), 'agent-co-glob-outside-'));
+  writeFileSync(join(outside, 'secret.txt'), 'outside secret');
+  symlinkSync(outside, join(cwd, 'glob-outside-link'));
+
+  try {
+    const result = await tools.get('glob')!({ pattern: 'glob-outside-link/*' }, ctx());
+    assert.equal(result.success, false);
+    assert.match(result.output, /符号链接/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(join(cwd, 'glob-outside-link'), { force: true });
+  }
+});
+
 // =================== grep ===================
 
 test('grep 找包含 "world" 的文件', async () => {
@@ -266,6 +333,24 @@ test('grep 无匹配返 (no matches)', async () => {
   const result = await tools.get('grep')!({ pattern: 'nonexistent-xyzzy' }, ctx());
   assert.equal(result.success, true);
   assert.equal(result.output, '(no matches)');
+});
+
+test('grep 不通过 shell 解释 pattern 或越界路径', async () => {
+  const marker = join(tmpdir(), `agent-co-grep-marker-${Date.now()}`);
+  try {
+    const result = await tools.get('grep')!(
+      { pattern: `world; touch ${marker}`, path: '.' },
+      ctx(),
+    );
+    assert.equal(result.success, true);
+    assert.equal(existsSync(marker), false);
+    await assert.rejects(
+      tools.get('grep')!({ pattern: 'world', path: '..' }, ctx()),
+      /工作目录内/,
+    );
+  } finally {
+    rmSync(marker, { force: true });
+  }
 });
 
 // =================== list_files ===================
@@ -288,6 +373,29 @@ test('list_files recursive 遍历子目录', async () => {
   const result = await tools.get('list_files')!({ path: '.', recursive: true, maxDepth: 3 }, ctx());
   assert.equal(result.success, true);
   assert.ok(result.output.includes('sub'));
+});
+
+test('list_files 拒绝非法或过深的 maxDepth', async () => {
+  for (const maxDepth of [-1, 1.5, Infinity, Number.NaN, 21]) {
+    const result = await tools.get('list_files')!({ path: '.', recursive: true, maxDepth }, ctx());
+    assert.equal(result.success, false);
+    assert.match(result.output, /maxDepth/);
+  }
+});
+
+test('list_files 不跟随工作目录内指向外部的符号链接', async () => {
+  const outside = mkdtempSync(join(tmpdir(), 'agent-co-list-outside-'));
+  writeFileSync(join(outside, 'secret.txt'), 'outside secret');
+  symlinkSync(outside, join(cwd, 'list-outside-link'));
+
+  try {
+    const result = await tools.get('list_files')!({ path: '.', recursive: true, maxDepth: 3 }, ctx());
+    assert.equal(result.success, true);
+    assert.doesNotMatch(result.output, /secret\.txt/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(join(cwd, 'list-outside-link'), { force: true });
+  }
 });
 
 // =================== web_fetch ===================
@@ -316,4 +424,15 @@ test('web_fetch 失败时透出错误原因', async () => {
   const result = await tools.get('web_fetch')!({ url: 'not-a-url' }, ctx());
   assert.equal(result.success, false);
   assert.ok(result.output.length > 0);
+});
+
+test('web_fetch 拒绝负数和非有限 maxLength', async () => {
+  for (const maxLength of [-1, 0, Infinity, Number.NaN]) {
+    const result = await tools.get('web_fetch')!(
+      { url: 'https://example.com/', maxLength },
+      ctx(),
+    );
+    assert.equal(result.success, false);
+    assert.match(result.output, /maxLength/);
+  }
 });

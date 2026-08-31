@@ -28,7 +28,6 @@ export function createWorkflowRuntime(graph: WorkflowGraph): WorkflowRuntimeStat
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
   };
 }
 
@@ -88,6 +87,9 @@ export function resolveNextNode(
   if (!node) throw new Error(`流程图节点“${nodeId}”不存在`);
   if (node.type === 'end') return null;
   if (node.type === 'start' || node.type === 'stage' || node.type === 'loop_start') return singleTransition(graph, node);
+  if (node.type === 'parallel_split' || node.type === 'parallel_join') {
+    throw new Error('并行节点必须由并行调度器执行');
+  }
   if (node.type === 'condition' || node.type === 'loop_end') {
     if (!runtime && node.type === 'loop_end') throw new Error(`循环判断节点“${node.id}”缺少运行时状态`);
     throw new Error('LLM 判断条件必须异步执行');
@@ -108,9 +110,11 @@ export async function resolveNextNodeAsync(
   if (node.type === 'condition') {
     const outgoing = graph.edges.filter(edge => edge.source === node.id);
     let reason: string | undefined;
-    for (const edge of outgoing) {
+    for (const [index, edge] of outgoing.entries()) {
       if (edge.type !== 'condition') continue;
-      const result = await llmMatcher.matches(edge.condition);
+      const conditionIndex = edge.conditionIndex ?? index + 1;
+      const condition = node.conditions?.[conditionIndex - 1] ?? edge.condition;
+      const result = await llmMatcher.matches(condition);
       if (result.matched) return { ...transitionForEdge(graph, edge), reason: result.reason, controlResult: result.controlResult };
       reason = result.reason;
     }

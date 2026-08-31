@@ -4,21 +4,71 @@ import { ProviderRepo, type StoredProvider } from '../store/providers.js';
 
 export interface ProviderConfig {
   id: string;
+  displayName?: string;
   type: LLMProviderType;
   apiKey?: string;
   endpoint?: string;
-  /**
-   * 自定义 API path (e.g. "/chat/completions")。
-   * 留空 = 走 pi-ai 标准 (/chat/completions for openai / /v1/messages for anthropic)。
-   * 自定义值当前会被 pi-ai 忽略(SDK 强制 baseURL),见 pi-bridge.ts TODO。
-   */
-  path?: string;
   model: string;
   maxTokens?: number;
   temperature?: number;
   source?: 'db' | 'yaml' | 'env';
   enabled?: boolean;
 }
+
+export function validateProviderModelParameters(value: {
+  maxTokens?: unknown;
+  temperature?: unknown;
+}): string | undefined {
+  if (
+    value.maxTokens !== undefined
+    && (
+      typeof value.maxTokens !== 'number'
+      || !Number.isSafeInteger(value.maxTokens)
+      || value.maxTokens < 1
+      || value.maxTokens > 1_000_000
+    )
+  ) {
+    return 'maxTokens 必须是 1 到 1000000 之间的整数';
+  }
+  if (
+    value.temperature !== undefined
+    && (
+      typeof value.temperature !== 'number'
+      || !Number.isFinite(value.temperature)
+      || value.temperature < 0
+      || value.temperature > 2
+    )
+  ) {
+    return 'temperature 必须是 0 到 2 之间的有限数字';
+  }
+  return undefined;
+}
+
+export function validateProviderEndpoint(endpoint: unknown): string | undefined {
+  if (endpoint === undefined || endpoint === '') return undefined;
+  if (typeof endpoint !== 'string') return 'endpoint 必须是字符串';
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return 'endpoint 仅支持 http 或 https URL';
+    }
+  } catch {
+    return 'endpoint 必须是合法的绝对 URL';
+  }
+  return undefined;
+}
+
+export function isLocalProvider(config: Pick<ProviderConfig, 'endpoint'>): boolean {
+  if (!config.endpoint) return false;
+  try {
+    const url = new URL(config.endpoint);
+    return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+const LOCAL_PROVIDER_API_KEY = 'agent-company-local';
 
 /**
  * LLM Provider Registry — Phase 3 重构
@@ -34,7 +84,7 @@ export class LLMRegistry {
   private providers = new Map<string, LLMProvider>();
   // 球球 review 2026-08-15:model 不在 LLMProvider 对象上(pi-ai 内部用,不挂外面),
   // 之前 list() 读 (p as any).model 永远拿不到所以 "unknown"。存到 metadata 里。
-  private metadata = new Map<string, { source: string; enabled: boolean; model: string; type: LLMProviderType }>();
+  private metadata = new Map<string, { source: string; enabled: boolean; model: string; type: LLMProviderType; displayName?: string }>();
 
   init(yamlConfigs: ProviderConfig[], dbProviders: StoredProvider[] = []): void {
     this.providers.clear();
@@ -46,10 +96,10 @@ export class LLMRegistry {
     for (const p of dbProviders) {
       this.addWithSource({
         id: p.id,
+        displayName: p.displayName,
         type: p.type,
         apiKey: p.apiKey,
         endpoint: p.endpoint,
-        path: p.path,
         model: p.model,
         maxTokens: p.maxTokens,
         temperature: p.temperature,
@@ -60,23 +110,29 @@ export class LLMRegistry {
   }
 
   private addWithSource(cfg: ProviderConfig): void {
+    const parameterError = validateProviderModelParameters(cfg);
+    if (parameterError) throw new Error(parameterError);
+    const endpointError = validateProviderEndpoint(cfg.endpoint);
+    if (endpointError) throw new Error(endpointError);
     if (cfg.enabled === false) {
       this.remove(cfg.id);
       console.log(`[registry] skip ${cfg.id} (disabled)`);
       return;
     }
-    const apiKey = this.resolveEnv(cfg.apiKey ?? '');
+    const configuredApiKey = this.resolveEnv(cfg.apiKey ?? '');
+    const apiKey = configuredApiKey || (
+      isLocalProvider(cfg) ? LOCAL_PROVIDER_API_KEY : ''
+    );
 
-    // 球球要求"完全不要 mock,走不通就报错" — 没 apiKey 直接抛错让前端立刻知道。
     if (!apiKey) {
       throw new Error(
-        `Provider "${cfg.id}" type=${cfg.type} 但 apiKey 为空。` +
-        `必须在「设置 → LLM」里填入真实 API key 才能保存。`,
+        `提供商“${cfg.id}”缺少 API 密钥。` +
+        '远程服务必须填写 API 密钥；本地 Ollama / vLLM 可留空。',
       );
     }
 
     // 设置环境变量让 pi-ai 自己解析
-    if (apiKey) {
+    if (configuredApiKey) {
       // 给 pi-ai 一个稳定的 env 名字
       const envName = `PI_LLM_API_KEY_${cfg.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
       process.env[envName] = apiKey;
@@ -98,6 +154,7 @@ export class LLMRegistry {
       enabled: true,
       model: cfg.model,   // ← 存到 metadata,list() 用它
       type: cfg.type,
+      displayName: cfg.displayName,
     });
   }
 
@@ -122,6 +179,7 @@ export class LLMRegistry {
     model: string;
     source: string;
     enabled: boolean;
+    displayName?: string;
   }> {
     return Array.from(this.providers.entries()).map(([id, p]) => {
       // 球球 review 2026-08-15:model 不在 provider 对象上,要从 metadata 读
@@ -132,6 +190,7 @@ export class LLMRegistry {
         model: meta.model,
         source: meta.source,
         enabled: meta.enabled,
+        displayName: meta.displayName,
       };
     });
   }

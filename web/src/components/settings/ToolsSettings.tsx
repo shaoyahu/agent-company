@@ -95,12 +95,7 @@ export function ToolsSettings({ onJumpToLLM }: { onJumpToLLM?: () => void } = {}
   const handleQuickTest = async (t: CustomTool) => {
     setTesting(t.id);
     try {
-      // 简单测试:传一个空对象 / 或者 shell 的占位
       const sample: Record<string, unknown> = {};
-      if (t.type === 'shell') {
-        const cfg = t.config as { params?: string[] };
-        for (const p of cfg.params ?? []) sample[p] = 'test';
-      }
       const result = await api.testTool({ type: t.type, config: t.config, input: sample });
       toast.push({
         title: result.success ? '✓ 测试成功' : '✕ 测试失败',
@@ -157,7 +152,7 @@ export function ToolsSettings({ onJumpToLLM }: { onJumpToLLM?: () => void } = {}
       >
         <div style={{ width: 22, height: 22, borderRadius: 'var(--ui-radius)', background: 'var(--accent-soft)', color: 'var(--accent-2)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, fontFamily: 'var(--font-mono)', flexShrink: 0 }}>ⓘ</div>
         <div style={{ flex: 1, fontSize: 12, color: 'var(--text-2)', lineHeight: 1.6 }}>
-          本机 CLI 用于直接执行已安装的命令行程序，并在保存前探测可用模型。HTTP、Shell、Prompt
+          本机 CLI 用于直接执行已安装的命令行程序，并在保存前探测可用模型。HTTP、Prompt
           是 Agent 在 LLM 执行过程中可调用的工具。
         </div>
       </div>
@@ -195,7 +190,7 @@ export function ToolsSettings({ onJumpToLLM }: { onJumpToLLM?: () => void } = {}
             <EmptyState
               icon={<Wrench size={20} strokeWidth={1.5} />}
               title="还没有自定义 tool"
-              description="添加本机 CLI，或创建 HTTP / Shell / Prompt 工具"
+              description="添加本机 CLI，或创建 HTTP / Prompt 工具"
               action={(
                 <div style={{ display: 'flex', gap: 8 }}>
                   <Button variant="primary" onClick={() => { setEditing(null); setAddType('cli'); setShowAdd(true); }}>添加本机 CLI</Button>
@@ -381,7 +376,12 @@ function ToolEditor({ existing, initialType, onSave, onCancel }: {
       const cfg = type === 'cli' ? normalizeCliToolConfig(cliConfig) : JSON.parse(configText);
       let input: Record<string, unknown> = {};
       if (type !== 'cli') {
-        try { input = JSON.parse(testInput); } catch {}
+        try {
+          input = JSON.parse(testInput);
+        } catch {
+          setTestResult({ success: false, output: '测试输入不是合法 JSON' });
+          return;
+        }
       }
       const result = await api.testTool({ type, config: cfg, input });
       setTestResult(result);
@@ -432,8 +432,8 @@ function ToolEditor({ existing, initialType, onSave, onCancel }: {
               />
             </Field>
             <Field label="类型">
-              <div className="grid grid-cols-4 border" style={{ borderColor: 'var(--line)', borderRadius: 3, overflow: 'hidden' }}>
-                {(['http', 'shell', 'prompt', 'cli'] as const).map(t => (
+              <div className="grid grid-cols-3 border" style={{ borderColor: 'var(--line)', borderRadius: 3, overflow: 'hidden' }}>
+                {(['http', 'prompt', 'cli'] as const).map(t => (
                   <button
                     key={t}
                     onClick={() => onChangeType(t)}
@@ -500,7 +500,6 @@ function ToolEditor({ existing, initialType, onSave, onCancel }: {
               />
               <div className="text-[10px] mt-1.5" style={{ color: 'var(--faint)' }}>
                 {type === 'http' && '支持字段:url / method / headers / bodyMode (json|form|query) / bearerToken / timeoutMs'}
-                {type === 'shell' && '支持字段:command (用 {{name}} 占位) / params (必填参数名数组) / timeoutMs'}
                 {type === 'prompt' && '支持字段:template (用 {{name}} 占位,返回渲染后文本)'}
               </div>
             </Field>
@@ -818,7 +817,6 @@ function CliConfigFields({
 
 function defaultConfigFor(t: CustomTool['type']): any {
   if (t === 'http') return { url: 'https://api.example.com/endpoint', method: 'POST', bodyMode: 'json' };
-  if (t === 'shell') return { command: 'echo hello {{name}}', params: ['name'], timeoutMs: 10000 };
   if (t === 'cli') return {
     command: '',
     argsTemplate: '',

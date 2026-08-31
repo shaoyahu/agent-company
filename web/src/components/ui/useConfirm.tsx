@@ -37,6 +37,7 @@ export function useConfirm() {
       return null;
     });
   }, []);
+  const cancel = useCallback(() => close(false), [close]);
 
   const dialog = state ? (
     <ConfirmDialog
@@ -46,7 +47,7 @@ export function useConfirm() {
     />
   ) : null;
 
-  return { confirm, dialog };
+  return { confirm, dialog, cancel };
 }
 
 function ConfirmDialog({

@@ -3,12 +3,10 @@ import { getDB } from './db.js';
 
 export interface StoredProvider {
   id: string;
+  displayName: string;
   type: 'anthropic' | 'openai';
   apiKey: string;
   endpoint?: string;
-  /** 自定义 API 路径 — NULL = 走协议标准(/chat/completions 或 /v1/messages);
-   *  非空 = 跳过 pi-ai 自动 append,用 fetch 直接发到 {endpoint}{path} */
-  path?: string;
   model: string;
   maxTokens?: number;
   temperature?: number;
@@ -40,22 +38,23 @@ export class ProviderRepo {
     return row ? this.fromRow(row) : null;
   }
 
-  upsert(p: Omit<StoredProvider, 'createdAt' | 'updatedAt'>): StoredProvider {
+  upsert(p: Omit<StoredProvider, 'createdAt' | 'updatedAt' | 'displayName'> & { displayName?: string }): StoredProvider {
     const now = Date.now();
     const existing = this.get(p.id);
+    const displayName = p.displayName?.trim() || p.id;
     if (existing) {
       this.db
         .prepare(
           `UPDATE llm_providers SET
-            type = ?, api_key = ?, endpoint = ?, path = ?, model = ?,
+            display_name = ?, type = ?, api_key = ?, endpoint = ?, path = NULL, model = ?,
             max_tokens = ?, temperature = ?, enabled = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
+          displayName,
           p.type,
           p.apiKey,
           p.endpoint ?? null,
-          p.path ?? null,
           p.model,
           p.maxTokens ?? null,
           p.temperature ?? null,
@@ -66,15 +65,15 @@ export class ProviderRepo {
     } else {
       this.db
         .prepare(
-          `INSERT INTO llm_providers (id, type, api_key, endpoint, path, model, max_tokens, temperature, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO llm_providers (id, display_name, type, api_key, endpoint, path, model, max_tokens, temperature, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           p.id,
+          displayName,
           p.type,
           p.apiKey,
           p.endpoint ?? null,
-          p.path ?? null,
           p.model,
           p.maxTokens ?? null,
           p.temperature ?? null,
@@ -99,10 +98,10 @@ export class ProviderRepo {
 
   private fromRow = (row: any): StoredProvider => ({
     id: row.id,
+    displayName: row.display_name ?? row.id,
     type: row.type,
     apiKey: row.api_key,
     endpoint: row.endpoint ?? undefined,
-    path: row.path ?? undefined,
     model: row.model,
     maxTokens: row.max_tokens ?? undefined,
     temperature: row.temperature ?? undefined,

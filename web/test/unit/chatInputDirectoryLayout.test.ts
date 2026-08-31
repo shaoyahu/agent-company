@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { buildCreateProjectPayload } from '../../src/components/dashboard/ChatInputBox.js';
 
 const source = readFileSync(
   new URL('../../src/components/dashboard/ChatInputBox.tsx', import.meta.url),
@@ -62,16 +63,32 @@ test('文件夹选择入口和下拉项必须有 hover 反馈', () => {
   assert.match(dashboardCss, /\.chat-input-box__folder-action:hover/);
 });
 
-test('工作台输入框面板使用白色背景', () => {
-  assert.match(dashboardCss, /\.chat-input-box__panel[\s\S]*?background: #fff/);
+test('工作台输入框面板使用 Operational Studio raised surface', () => {
+  assert.match(dashboardCss, /\.chat-input-box__panel[\s\S]*?background: var\(--surface-raised\)/);
 });
 
 test('首页输入内容作为 initialMessage 传给项目,不再拆成项目标题和描述', () => {
-  assert.match(source, /initialMessage: text\.trim\(\)/);
   assert.doesNotMatch(source, /splitMessage\(text\)/);
   assert.doesNotMatch(source, /const \{ title, description \} = splitMessage/);
-  assert.match(source, /const title = projectMode === 'solo' \? '新的 SOLO 对话' : '新的创造项目'/);
-  assert.match(source, /api\.createProject\(\{[\s\S]*?title,[\s\S]*?initialMessage: text\.trim\(\)/);
+  assert.deepEqual(buildCreateProjectPayload({
+    mode: 'creative',
+    text: '  完成首页任务  ',
+    projectDir: '/tmp/project',
+    workflowId: 'standard',
+    agentId: 'solo-agent',
+    managerAgentId: 'manager-agent',
+    thinking: true,
+    autoApprove: 'always',
+    attachments: [],
+  }), {
+    title: '新的创造项目',
+    initialMessage: '完成首页任务',
+    projectDir: '/tmp/project',
+    mode: 'creative',
+    workflowId: 'standard',
+    thinking: true,
+    autoApprove: 'always',
+  });
 });
 
 test('加载 Home 快速目录后不自动选中首项', () => {
@@ -90,4 +107,10 @@ test('Home 不可写候选禁用并阻止选择且显示不可写状态', () => 
   assert.match(source, /if \(!d\.writable\) return;/);
   assert.match(source, /title=\{d\.writable \? d\.path : '不可写'\}/);
   assert.match(source, /\{d\.writable \? null : '不可写'\}/);
+});
+
+test('ChatInputBox operation panel keeps directory controls in the toolbelt', () => {
+  assert.match(source, /chat-input-box__toolbelt/);
+  assert.match(source, /chat-input-box__folder-trigger/);
+  assert.match(dashboardCss, /\.chat-input-box__folder-trigger:hover/);
 });

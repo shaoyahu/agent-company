@@ -1,5 +1,8 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { StoredCustomTool } from '../../src/store/customTools.js';
 import {
   clearCliModelsCache,
@@ -43,6 +46,29 @@ test('regex 按捕获组全局提取', () => {
     }),
     ['m1', 'm2'],
   );
+});
+
+test('Claude Code /model 输出解析为可选择模型列表', () => {
+  const output = [
+    'Current model: qwen3.8:27b (effort: high)',
+    'Usage: /model <name>. Available: sonnet, opus, haiku, fable, best, sonnet[1m], opus[1m], fable[1m], opusplan, default, or a full model ID.',
+  ].join('\n');
+
+  assert.deepEqual(parseCliModels(output, {
+    type: 'regex',
+    pattern: '(?:Available:|,)\\s*([A-Za-z0-9_.:-]+(?:\\[[^\\]]+\\])?)(?=,|,?\\s+or\\s+a\\s+full\\s+model\\s+ID\\.)',
+  }), [
+    'sonnet',
+    'opus',
+    'haiku',
+    'fable',
+    'best',
+    'sonnet[1m]',
+    'opus[1m]',
+    'fable[1m]',
+    'opusplan',
+    'default',
+  ]);
 });
 
 for (const hostile of [undefined, null, '', '   ', '__proto__', 'constructor']) {
@@ -95,6 +121,59 @@ test('真实命令输出模型并命中缓存', async () => {
   assert.deepEqual(first.models, ['m1', 'm2']);
   assert.equal(first.cached, false);
   assert.equal(second.cached, true);
+});
+
+test('slash 模型命令写入 CLI stdin 而不是作为 argv 参数', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-company-cli-models-'));
+  const command = join(root, 'fake-cli');
+  writeFileSync(command, [
+    '#!/bin/sh',
+    'read line',
+    'if [ "$line" = "/model" ]; then',
+    '  printf "m1\\nm2\\n"',
+    '  exit 0',
+    'fi',
+    'printf "argv=%s stdin=%s\\n" "$*" "$line" >&2',
+    'exit 3',
+    '',
+  ].join('\n'));
+  chmodSync(command, 0o755);
+
+  try {
+    const result = await discoverCliModels(tool({
+      command,
+      argsTemplate: '',
+      modelsCommand: '/model',
+      modelsParser: { type: 'lines' },
+    }));
+
+    assert.equal(result.available, true);
+    assert.deepEqual(result.models, ['m1', 'm2']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('模型探测不继承 Provider API key，但保留显式配置变量', async () => {
+  const secretKey = 'PI_LLM_API_KEY_MODEL_ISOLATION';
+  const original = process.env[secretKey];
+  process.env[secretKey] = 'host-secret';
+  try {
+    const result = await discoverCliModels(tool({
+      command: '/bin/sh',
+      argsTemplate: '',
+      modelsCommand: '-c "echo \\"$'
+        + secretKey
+        + '\\"; echo \\"$EXPLICIT_MODEL_VALUE\\""',
+      modelsParser: { type: 'lines' },
+      env: { EXPLICIT_MODEL_VALUE: 'configured-model' },
+    }));
+    assert.equal(result.available, true);
+    assert.deepEqual(result.models, ['configured-model']);
+  } finally {
+    if (original === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = original;
+  }
 });
 
 test('非零退出透出真实错误', async () => {

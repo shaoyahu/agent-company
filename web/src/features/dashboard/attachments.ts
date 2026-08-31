@@ -1,6 +1,7 @@
 export interface ProjectAttachment {
   name: string;
   size: number;
+  mimeType?: string;
   contentBase64: string;
 }
 
@@ -19,6 +20,7 @@ export async function fileToProjectAttachment(file: File, fallbackName?: string)
   return {
     name: file.name || fallbackName || '附件',
     size: file.size,
+    ...(file.type ? { mimeType: file.type } : {}),
     contentBase64: arrayBufferToBase64(await file.arrayBuffer()),
   };
 }

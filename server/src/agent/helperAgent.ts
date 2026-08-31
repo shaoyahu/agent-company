@@ -12,7 +12,11 @@
 import type { LLMRegistry } from '../llm/registry.js';
 import type { LLMMessage, ToolCall, ChatResponse } from '../llm/types.js';
 import { readFileSync } from 'node:fs';
-import { CustomToolRepo, type CustomToolType } from '../store/customTools.js';
+import {
+  CustomToolRepo,
+  type CustomToolConfig,
+  type CustomToolType,
+} from '../store/customTools.js';
 import {
   listSkills,
   getSkill,
@@ -107,11 +111,18 @@ export const HELPER_TOOL_DEFS: Array<{
 // ─── 执行器 ────────────────────────────────────────
 type ToolResult = { success: boolean; output: string; data?: any };
 
+function isCustomToolConfig(value: unknown): value is CustomToolConfig {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 async function execCreateTool(input: Record<string, unknown>): Promise<ToolResult> {
   const name = String(input.name ?? '').trim();
   const type = String(input.type ?? '') as CustomToolType;
   if (!name || !['http', 'shell', 'prompt'].includes(type)) {
     return { success: false, output: 'name/type 必填且 type 必须是 http/shell/prompt' };
+  }
+  if (type === 'shell') {
+    return { success: false, output: '自定义 Shell 工具已禁用' };
   }
   if (!/^[a-z0-9_-]+$/i.test(name)) {
     return { success: false, output: `name "${name}" 不合法,只能字母/数字/下划线/短横线` };
@@ -120,7 +131,10 @@ async function execCreateTool(input: Record<string, unknown>): Promise<ToolResul
   if (repo.getByName(name)) {
     return { success: false, output: `已存在同名 tool "${name}",换名字或者用 update_custom_tool` };
   }
-  const config = (input.config && typeof input.config === 'object' ? input.config : {}) as any;
+  const config = input.config === undefined ? {} : input.config;
+  if (!isCustomToolConfig(config)) {
+    return { success: false, output: 'config 必须是对象' };
+  }
   try {
     const saved = repo.upsert({
       id: name,
@@ -146,14 +160,15 @@ async function execUpdateTool(input: Record<string, unknown>): Promise<ToolResul
   const repo = new CustomToolRepo();
   const existing = repo.getByName(name);
   if (!existing) return { success: false, output: `tool "${name}" 不存在` };
-  const newConfig = input.config !== undefined
-    ? (typeof input.config === 'object' && input.config !== null ? input.config : existing.config)
-    : existing.config;
+  const newConfig = input.config === undefined ? existing.config : input.config;
+  if (!isCustomToolConfig(newConfig)) {
+    return { success: false, output: 'config 必须是对象' };
+  }
   try {
     const saved = repo.upsert({
       ...existing,
       description: input.description !== undefined ? String(input.description) : existing.description,
-      config: newConfig as any,
+      config: newConfig,
       enabled: input.enabled !== undefined ? Boolean(input.enabled) : existing.enabled,
     });
     reloadCustomTools();

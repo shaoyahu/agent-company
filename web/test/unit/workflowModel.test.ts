@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { WorkflowGraph } from '../../src/api/client.js';
+import type { WorkflowEdge, WorkflowGraph, WorkflowNode } from '../../src/api/client.js';
 import {
   addWorkflowConnection,
   createWorkflowGraph,
@@ -67,18 +67,18 @@ test('接收信息候选仅包含图上游节点并安全拒绝 hostile 节点 I
   }
 });
 
-test('草稿校验要求阶段 Agent 与条件 Agent', () => {
+test('草稿校验允许空 Agent 以便运行时使用首个启用 Agent', () => {
   const invalid = graph();
   const stage = invalid.nodes[1];
   assert.equal(stage?.type, 'stage');
   if (stage?.type !== 'stage') throw new Error('测试阶段缺失');
   stage.agentId = '';
-  assert.match(validateWorkflowDraft(invalid).join('；'), /Agent/);
-
-  stage.agentId = 'builder';
   const edge = invalid.edges[2];
   assert.equal(edge?.type, 'condition');
   if (edge?.type !== 'condition') throw new Error('测试条件出口缺失');
+  edge.condition.agentId = '';
+  assert.doesNotMatch(validateWorkflowDraft(invalid).join('；'), /Agent/);
+
   edge.condition.inputNodeIds = ['start'];
   assert.match(validateWorkflowDraft(invalid).join('；'), /引用了未接收的信息/);
 });
@@ -92,7 +92,58 @@ test('条件节点仅允许一至五个条件出口和一个默认出口', () =>
     invalid.nodes.push({ id: `end-${index}`, type: 'end' });
     invalid.edges.push({ ...structuredClone(seed), id: `extra-${index}`, target: `end-${index}` });
   }
-  assert.match(validateWorkflowDraft(invalid).join('；'), /必须有一至五个条件出口/);
+  assert.match(validateWorkflowDraft(invalid).join('；'), /必须配置一至五个条件出口/);
+});
+
+test('条件节点的 Flow 数据只暴露已配置的条件出口数量', () => {
+  const initial = graph();
+  initial.edges = initial.edges.filter(edge => edge.type !== 'condition');
+  const initialCondition = toReactFlow(initial).nodes.find(node => node.id === 'condition');
+  assert.equal(initialCondition?.data.conditionExitCount, 0);
+
+  const configured = graph();
+  configured.nodes.push({ id: 'end-second', type: 'end' });
+  const firstCondition = configured.edges.find(
+    (edge): edge is Extract<WorkflowEdge, { type: 'condition' }> => edge.id === 'condition-ok',
+  );
+  if (!firstCondition) throw new Error('测试条件出口缺失');
+  configured.edges.push({
+    id: 'condition-second',
+    source: 'condition',
+    target: 'end-second',
+    type: 'condition',
+    condition: structuredClone(firstCondition.condition),
+  });
+  const configuredCondition = toReactFlow(configured).nodes.find(node => node.id === 'condition');
+  assert.equal(configuredCondition?.data.conditionExitCount, 2);
+});
+
+test('未连线条件出口保存在节点上，且条件边保留出口编号', () => {
+  const draft = graph();
+  const condition = draft.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'condition' }> => node.id === 'condition',
+  );
+  if (!condition) throw new Error('测试条件节点缺失');
+  condition.conditionExitCount = 2;
+  draft.nodes.push({ id: 'condition-target-1', type: 'end' });
+  draft.nodes.push({ id: 'condition-target-2', type: 'end' });
+  const result = addWorkflowConnection(draft, {
+    source: 'condition',
+    target: 'condition-target-1',
+    kind: 'condition',
+    conditionIndex: 2,
+  });
+  assert.equal(result.error, null);
+  const added = result.graph.edges.at(-1);
+  assert.equal(added?.type, 'condition');
+  assert.equal(added?.conditionIndex, 2);
+  assert.equal(result.graph.nodes.length, draft.nodes.length);
+  assert.match(
+    validateWorkflowConnection(result.graph, {
+      source: 'condition', target: 'condition-target-2', kind: 'condition', conditionIndex: 2,
+    }) ?? '',
+    /条件 2 已连接/,
+  );
 });
 
 test('React Flow 往返保留 Agent、输入引用和条件配置', () => {
@@ -103,6 +154,108 @@ test('React Flow 往返保留 Agent、输入引用和条件配置', () => {
   assert.notStrictEqual(restored.nodes, original.nodes);
   assert.notStrictEqual(restored.edges, original.edges);
 });
+
+test('React Flow 往返保留并行分支出口编号', () => {
+  const original: WorkflowGraph = {
+    version: 1,
+    nodes: [
+      { id: 'start', type: 'start', position: { x: 0, y: 80 } },
+      { id: 'split', type: 'parallel_split', name: '并行分支', description: '', position: { x: 300, y: 80 } },
+      { id: 'branch-a', type: 'stage', stage: 'a', name: 'A', description: '', agentId: 'a', inputNodeIds: [], prompt: '', position: { x: 600, y: 80 } },
+      { id: 'branch-b', type: 'stage', stage: 'b', name: 'B', description: '', agentId: 'a', inputNodeIds: [], prompt: '', position: { x: 900, y: 80 } },
+        { id: 'branch-c', type: 'stage', stage: 'c', name: 'C', description: '', agentId: 'a', inputNodeIds: [], prompt: '', position: { x: 900, y: 200 } },
+      { id: 'join', type: 'parallel_join', name: '并行汇合', description: '', position: { x: 1200, y: 80 } },
+      { id: 'end', type: 'end', position: { x: 1500, y: 80 } },
+    ],
+    edges: [
+      { id: 'start-split', source: 'start', target: 'split', type: 'default' },
+      { id: 'split-b', source: 'split', target: 'branch-b', type: 'default', sourceHandle: 'parallel-2' },
+      { id: 'split-a', source: 'split', target: 'branch-a', type: 'default', sourceHandle: 'parallel-1' },
+        { id: 'split-c', source: 'split', target: 'branch-c', type: 'default', sourceHandle: 'parallel-3' },
+      { id: 'branch-a-join', source: 'branch-a', target: 'join', type: 'default' },
+      { id: 'branch-b-join', source: 'branch-b', target: 'join', type: 'default' },
+        { id: 'branch-c-join', source: 'branch-c', target: 'join', type: 'default' },
+      { id: 'join-end', source: 'join', target: 'end', type: 'default' },
+    ],
+  };
+
+  const flow = toReactFlow(original);
+    assert.equal(flow.nodes.find(node => node.id === 'split')?.data.parallelExitCount, 3);
+  assert.equal(flow.edges.find(edge => edge.id === 'split-b')?.sourceHandle, 'parallel-2');
+  assert.equal(flow.edges.find(edge => edge.id === 'split-a')?.sourceHandle, 'parallel-1');
+    assert.equal(flow.edges.find(edge => edge.id === 'split-c')?.sourceHandle, 'parallel-3');
+  assert.deepEqual(fromReactFlow(flow.nodes, flow.edges), original);
+});
+
+  test('并行分支出口编号必须唯一连续且拒绝 hostile sourceHandle', () => {
+    const original: WorkflowGraph = {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'split', type: 'parallel_split', name: '并行分支', description: '', position: { x: 300, y: 80 } },
+        { id: 'branch-a', type: 'stage', stage: 'a', name: 'A', description: '', agentId: 'a', inputNodeIds: [], prompt: '' },
+        { id: 'branch-b', type: 'stage', stage: 'b', name: 'B', description: '', agentId: 'a', inputNodeIds: [], prompt: '' },
+        { id: 'join', type: 'parallel_join', name: '并行汇合', description: '' },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-split', source: 'start', target: 'split', type: 'default' },
+        { id: 'split-a', source: 'split', target: 'branch-a', type: 'default', sourceHandle: 'parallel-1' },
+        { id: 'split-b', source: 'split', target: 'branch-b', type: 'default', sourceHandle: 'parallel-2' },
+        { id: 'branch-a-join', source: 'branch-a', target: 'join', type: 'default' },
+        { id: 'branch-b-join', source: 'branch-b', target: 'join', type: 'default' },
+        { id: 'join-end', source: 'join', target: 'end', type: 'default' },
+      ],
+    };
+    assert.deepEqual(validateWorkflowDraft(original), []);
+
+    const missing = structuredClone(original);
+    delete missing.edges[1]!.sourceHandle;
+    assert.match(validateWorkflowDraft(missing).join('\n'), /必须使用 parallel-1/);
+
+    const duplicate = structuredClone(original);
+    duplicate.edges[2]!.sourceHandle = 'parallel-1';
+    assert.match(validateWorkflowDraft(duplicate).join('\n'), /出口 1 被重复连接/);
+
+    const skipped = structuredClone(original);
+    skipped.edges[2]!.sourceHandle = 'parallel-3';
+    assert.match(validateWorkflowDraft(skipped).join('\n'), /未配置的并行出口|缺少 parallel-2/);
+
+    const hostile = structuredClone(original);
+    hostile.edges[2]!.sourceHandle = 'constructor';
+    assert.match(validateWorkflowDraft(hostile).join('\n'), /必须使用 parallel-1/);
+  });
+
+  test('并行分支连线必须从明确的 parallel-N 出口发出', () => {
+    const draft: WorkflowGraph = {
+      version: 1,
+      nodes: [
+        { id: 'split', type: 'parallel_split', name: '并行分支', description: '' },
+        { id: 'branch-a', type: 'stage', stage: 'a', name: 'A', description: '', agentId: 'a', inputNodeIds: [], prompt: '' },
+        { id: 'branch-b', type: 'stage', stage: 'b', name: 'B', description: '', agentId: 'a', inputNodeIds: [], prompt: '' },
+      ],
+      edges: [
+        { id: 'split-a', source: 'split', target: 'branch-a', type: 'default', sourceHandle: 'parallel-1' },
+      ],
+    };
+
+    assert.match(
+      validateWorkflowConnection(draft, { source: 'split', target: 'branch-b', kind: 'default' }) ?? '',
+      /请选择并行出口/,
+    );
+    assert.match(
+      validateWorkflowConnection(draft, {
+        source: 'split', target: 'branch-b', kind: 'default', sourceHandle: 'parallel-1',
+      }) ?? '',
+      /并行出口 1 已连接/,
+    );
+    assert.equal(
+      validateWorkflowConnection(draft, {
+        source: 'split', target: 'branch-b', kind: 'default', sourceHandle: 'parallel-2',
+      }),
+      null,
+    );
+  });
 
 test('循环回线进入循环开始节点顶部中央 Handle', () => {
   const graph: WorkflowGraph = {

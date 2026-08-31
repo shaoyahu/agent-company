@@ -1,6 +1,7 @@
 import type { AgentConfig } from '../types/company.js';
 import type { LLMMessage } from '../llm/types.js';
 import type { Conversation, ConversationMessage } from './types.js';
+import { conversationMessagesToLLM } from './messageAttachments.js';
 
 const BLOCKED_IDS = new Set(['__proto__', 'constructor']);
 const HISTORY_LIMIT = 100;
@@ -8,7 +9,16 @@ const HISTORY_LIMIT = 100;
 export interface DirectReplyDeps {
   getAgent(id: string): AgentConfig | undefined;
   getHistory(conversationId: string, limit: number): ConversationMessage[];
-  executeAgent(agent: AgentConfig, messages: LLMMessage[]): Promise<string>;
+  executeAgent(
+    agent: AgentConfig,
+    messages: LLMMessage[],
+    stream?: DirectReplyStream,
+  ): Promise<string>;
+}
+
+export interface DirectReplyStream {
+  messageId: string;
+  onDelta(delta: string, content: string): void;
 }
 
 function requireAgentId(value: unknown): string {
@@ -18,23 +28,11 @@ function requireAgentId(value: unknown): string {
   return id;
 }
 
-function toAgentHistory(messages: ConversationMessage[]): LLMMessage[] {
-  return messages
-    .map((message) => ({
-      role: message.senderType === 'human'
-        ? 'user'
-        : message.senderType === 'agent'
-          ? 'assistant'
-          : 'system',
-      content: message.content,
-      name: `${message.senderType}:${message.senderId}`,
-    }));
-}
-
 export async function generateDirectReply(
   conversation: Conversation,
   agentId: string,
   deps: DirectReplyDeps,
+  stream?: DirectReplyStream,
 ): Promise<string> {
   if (conversation.kind !== 'direct') {
     throw new Error('直接回复仅支持私聊会话');
@@ -47,7 +45,7 @@ export async function generateDirectReply(
   }
 
   const history = deps.getHistory(conversation.id, HISTORY_LIMIT);
-  const reply = await deps.executeAgent(agent, toAgentHistory(history));
+  const reply = await deps.executeAgent(agent, conversationMessagesToLLM(history), stream);
   if (typeof reply !== 'string' || !reply.trim()) {
     throw new Error(`Agent '${safeAgentId}' 未返回有效回复`);
   }

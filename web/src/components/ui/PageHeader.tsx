@@ -40,10 +40,12 @@ export function PageHeader({
   // 中等屏(<1200):description 允许 ellipsis
   const isNarrow = vp?.isNarrow ?? false;
   const showDescription = description && (!isNarrow || forceDescription);
-  const stackActions = isNarrow && actions;
+  const stackActions = Boolean(isNarrow && actions);
 
   return (
     <header
+      className="page-header"
+      data-stacked={stackActions || undefined}
       style={{
         // 球球 2026-08-15:界面设置 — 上下 padding 跟随密度档位
         padding: 'var(--ui-page-pad-y) 32px calc(var(--ui-page-pad-y) - 2px)',
@@ -56,10 +58,11 @@ export function PageHeader({
         gap: 16,
       }}
     >
-      <div style={{ minWidth: 0, flex: 1 }}>
+      <div className="page-header__main" style={{ minWidth: 0, flex: 1 }}>
         {/* breadcrumb — monospaced 标识 */}
         {breadcrumb && (
           <div
+            className="page-header__breadcrumb"
             style={{
               fontSize: 11,
               fontFamily: 'var(--font-mono)',
@@ -77,8 +80,9 @@ export function PageHeader({
         )}
 
         {/* 主标题 + tags */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>
+        <div className="page-header__title-row" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>
           <h1
+            className="page-header__title"
             style={{
               fontSize: 22,
               fontWeight: 600,
@@ -103,6 +107,7 @@ export function PageHeader({
 
         {showDescription && (
           <p
+            className="page-header__description"
             style={{
               fontSize: 13,
               color: 'var(--muted)',
@@ -120,6 +125,7 @@ export function PageHeader({
 
       {actions && (
         <div
+          className="page-header__actions"
           style={{
             display: 'flex',
             alignItems: 'center',

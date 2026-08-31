@@ -170,6 +170,37 @@ test('api.createProject → POST /api/projects + body', async () => {
   assert.ok(c.init?.body?.includes('contentBase64'));
 });
 
+test('api.createProject 主理人模式提交 managerAgentId 且不混入其他模式选择', async () => {
+  await api.createProject({
+    title: '新的主理人项目',
+    initialMessage: '完成发布准备',
+    projectDir: '/tmp/manager-project',
+    mode: 'manager',
+    managerAgentId: 'manager-1',
+    thinking: false,
+    autoApprove: 'prompt',
+    attachments: [
+      { name: '需求.txt', size: 3, contentBase64: 'eHl6' },
+    ],
+  });
+
+  const c = captured[0]!;
+  assert.equal(c.url, '/api/projects');
+  assert.equal(c.method, 'POST');
+  assert.equal(c.init?.body, JSON.stringify({
+    title: '新的主理人项目',
+    initialMessage: '完成发布准备',
+    projectDir: '/tmp/manager-project',
+    mode: 'manager',
+    managerAgentId: 'manager-1',
+    thinking: false,
+    autoApprove: 'prompt',
+    attachments: [
+      { name: '需求.txt', size: 3, contentBase64: 'eHl6' },
+    ],
+  }));
+});
+
 test('api.workflows → GET /api/workflows', async () => {
   await api.workflows();
   assert.equal(captured[0]!.url, '/api/workflows');
@@ -178,10 +209,15 @@ test('api.workflows → GET /api/workflows', async () => {
 
 test('WorkflowDefinition 和写入类型强制 graph，写入类型不包含旧字段', () => {
   assert.match(clientSource, /export interface WorkflowGraph\s*{/);
-  assert.match(
-    clientSource,
-    /export interface WorkflowDefinition\s*{[\s\S]*?\bgraph:\s*WorkflowGraph;/,
-  );
+  assert.doesNotMatch(clientSource, /export interface WorkflowTaskTemplate/);
+  assert.doesNotMatch(clientSource, /export interface WorkflowTaskTemplateGuidedConfig/);
+  const definition = clientSource.match(
+    /export interface WorkflowDefinition\s*{([\s\S]*?)\n}/,
+  )?.[1] ?? '';
+  assert.match(definition, /\bgraph:\s*WorkflowGraph;/);
+  assert.doesNotMatch(definition, /\bstages[?:]/);
+  assert.doesNotMatch(definition, /\btemplates[?:]/);
+  assert.doesNotMatch(definition, /\blegacyCompatible[?:]/);
   const writeInput = clientSource.match(
     /export interface WorkflowWriteInput\s*{([\s\S]*?)\n}/,
   )?.[1] ?? '';
@@ -306,10 +342,17 @@ test('api.providers → GET /api/providers', async () => {
 });
 
 test('api.upsertProvider → POST /api/providers + body', async () => {
-  await api.upsertProvider({ id: 'p1', type: 'openai', model: 'm1' });
+  await api.upsertProvider({ displayName: '阿里通义', type: 'openai', model: 'm1' });
   const c = captured[0]!;
   assert.equal(c.url, '/api/providers');
   assert.equal(c.method, 'POST');
+});
+
+test('api.updateProvider → PUT /api/providers/:id + body', async () => {
+  await api.updateProvider('p1', { displayName: '阿里通义', type: 'openai', model: 'm2' });
+  const c = captured[0]!;
+  assert.equal(c.url, '/api/providers/p1');
+  assert.equal(c.method, 'PUT');
 });
 
 test('api.deleteProvider → DELETE /api/providers/:id(无 body)', async () => {
@@ -392,10 +435,16 @@ test('api.uninstallSkill → DELETE /api/skills/:name', async () => {
   assert.equal(c.method, 'DELETE');
 });
 
-test('api.upsertAgent → POST /api/agents', async () => {
-  await api.upsertAgent({ id: 'a1', department: 'dev', role: 'worker', llm: 'p1' });
+test('api.createAgent → POST /api/agents', async () => {
+  await api.createAgent({ id: 'a1', department: 'dev', role: 'worker', llm: 'p1' });
   assert.equal(captured[0]!.url, '/api/agents');
   assert.equal(captured[0]!.method, 'POST');
+});
+
+test('api.updateAgent → PUT /api/agents/:id', async () => {
+  await api.updateAgent('a/1', { name: 'Agent 1' });
+  assert.equal(captured[0]!.url, '/api/agents/a%2F1');
+  assert.equal(captured[0]!.method, 'PUT');
 });
 
 test('api.deleteAgent → DELETE /api/agents/:id', async () => {
@@ -576,11 +625,24 @@ test('api.conversationMessages 编码分页参数', async () => {
 });
 
 test('api.sendConversationMessage → POST /api/conversations/:id/messages + body', async () => {
-  await api.sendConversationMessage('c/1', '你好');
+  await api.sendConversationMessage('c/1', '你好', [{
+    name: 'eye.png',
+    size: 3,
+    mimeType: 'image/png',
+    contentBase64: 'YWJj',
+  }]);
   const c = captured[0]!;
   assert.equal(c.url, '/api/conversations/c%2F1/messages');
   assert.equal(c.method, 'POST');
-  assert.equal(c.init?.body, JSON.stringify({ content: '你好' }));
+  assert.equal(c.init?.body, JSON.stringify({
+    content: '你好',
+    attachments: [{
+      name: 'eye.png',
+      size: 3,
+      mimeType: 'image/png',
+      contentBase64: 'YWJj',
+    }],
+  }));
 });
 
 test('api.pauseConversation → POST /api/conversations/:id/pause', async () => {

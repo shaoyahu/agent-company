@@ -13,7 +13,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,6 +30,39 @@ async function pingServer() {
   } catch {
     return false;
   }
+}
+
+async function createNoAgentWorkflow() {
+  const id = `smoke-empty-workflow-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const graph = {
+    version: 1,
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'end', type: 'end' },
+    ],
+    edges: [
+      { id: 'start-end', source: 'start', target: 'end', type: 'default' },
+    ],
+  };
+  const r = await fetch(`${BASE}/api/workflows`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, name: 'Smoke 空流程', graph }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(r.status, 200);
+  return id;
+}
+
+async function deleteWorkflow(id) {
+  const r = await fetch(`${BASE}/api/workflows/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.ok(
+    r.status === 200 || r.status === 404,
+    `清理临时流程 ${id} 失败: HTTP ${r.status}`,
+  );
 }
 
 // 端点表(球球 2026-08-15 review 后全项目 endpoint 一份 truth source)
@@ -59,7 +92,7 @@ const ENDPOINTS = [
     expect: 404, desc: '项目完整推进 hostile ID' },
   { method: 'GET',    path: '/api/projects/__proto__/messages',
     route: '/api/projects/:id/messages',
-    expect: 200, desc: '项目消息 hostile ID' },
+    expect: 404, desc: '项目消息 hostile ID' },
   { method: 'GET',    path: '/api/agents',                        expect: 200, desc: 'Agent 列表' },
   { method: 'GET',    path: '/api/departments',                   expect: 200, desc: '部门列表' },
   { method: 'GET',    path: '/api/tools',                         expect: 200, desc: 'Tool 列表' },
@@ -264,14 +297,11 @@ test('POST workflow 合法线性 graph 保存后可由 GET 无损回读', async 
         id: 'stage-prd',
         type: 'stage',
         stage: 'prd',
-        templates: [{
-          phase: 'prd',
-          department: 'product',
-          assigneeHint: 'product-head',
-          title: '写接口需求',
-          promptTemplate: '写 {{title}} 的接口需求',
-          dependsOn: [],
-        }],
+        name: 'PRD',
+        description: '',
+        agentId: '',
+        inputNodeIds: ['start'],
+        prompt: '写接口需求',
       },
       { id: 'end', type: 'end' },
     ],
@@ -365,7 +395,7 @@ test('POST /api/providers — id 含空格 400 + 中文错因', async (t) => {
   assert.equal(r.status, 400);
   const data = await r.json();
   assert.ok(data.error, '必须有 error 字段');
-  assert.match(data.error, /alphanumeric|dash|underscore/i, '错因应解释 id 命名规范');
+  assert.match(data.error, /字母|数字|短横线|下划线/, '错因应解释 id 命名规范');
 });
 
 test('POST /api/providers — 缺 model 400', async (t) => {
@@ -383,7 +413,7 @@ test('POST /api/providers — 缺 model 400', async (t) => {
   });
   assert.equal(r.status, 400);
   const data = await r.json();
-  assert.match(data.error, /model are required/i);
+  assert.match(data.error, /model 必须是非空字符串/);
 });
 
 test('POST /api/providers — 非法 type 400 + 提示已不支持 mock', async (t) => {
@@ -406,13 +436,25 @@ test('POST /api/providers — 非法 type 400 + 提示已不支持 mock', async 
 
 test('POST /api/agents — llm 不存在 400 + 中文错因', async (t) => {
   if (!await pingServer()) { t.skip('dev server 不通'); return; }
+  const departmentId = `smoke-dept-${Date.now()}`;
+  const createDept = await fetch(`${BASE}/api/departments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      englishName: departmentId,
+      name: 'Smoke 部门',
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(createDept.status, 200);
+  try {
   const r = await fetch(`${BASE}/api/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       englishName: `smoke-bad-llm-${Date.now()}`,
       name: 'Smoke Bad LLM',
-      department: 'dev',
+      department: departmentId,
       role: 'worker',
       llm: 'no-such-llm-provider',
     }),
@@ -422,6 +464,12 @@ test('POST /api/agents — llm 不存在 400 + 中文错因', async (t) => {
   const data = await r.json();
   assert.match(data.error, /LLM 'no-such-llm-provider' not found/);
   assert.match(data.error, /设置 → LLM/, '错因应提示去设置 LLM');
+  } finally {
+    await fetch(`${BASE}/api/departments/${encodeURIComponent(departmentId)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
+  }
 });
 
 test('POST /api/agents — role 非法 400', async (t) => {
@@ -805,31 +853,37 @@ test('POST /api/projects — projectDir 路径穿越应 400(球球 review 2026-0
 
 test('POST /api/projects — projectDir 用 home 下的真实目录应 200', async (t) => {
   if (!await pingServer()) return t.skip();
+  const workflowId = await createNoAgentWorkflow();
   // 用 Documents 作为合法 projectDir(大多数 macOS 用户都有)
   const homeDirsR = await fetch(`${BASE}/api/fs/home-dirs`, { signal: AbortSignal.timeout(3000) });
   const homeDirsData = await homeDirsR.json();
   const documents = homeDirsData.dirs.find((d) => d.key === 'documents');
-  if (!documents) return t.skip('没有 ~/Documents');
-  const r = await fetch(`${BASE}/api/projects`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: 'projectDir 测试项目',
-      description: '测 home 下目录',
-      projectDir: documents.path,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(r.status, 200);
-  const project = await r.json();
-  assert.ok(project.id);
-  // 清理:smoke after 钩子不会清 projects(smoke prefix 匹配),直接 db 删
-  const Database = (await import('better-sqlite3')).default;
-  const db = new Database(SMOKE_DB_PATH);
-  db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(project.id);
-  db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(project.id);
-  db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
-  db.close();
+  try {
+    if (!documents) return t.skip('没有 ~/Documents');
+    const r = await fetch(`${BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'projectDir 测试项目',
+        description: '测 home 下目录',
+        projectDir: documents.path,
+        workflowId,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(r.status, 200);
+    const project = await r.json();
+    assert.ok(project.id);
+    // 清理:smoke after 钩子不会清 projects(smoke prefix 匹配),直接 db 删
+    const Database = (await import('better-sqlite3')).default;
+    const db = new Database(SMOKE_DB_PATH);
+    db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(project.id);
+    db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(project.id);
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
+    db.close();
+  } finally {
+    await deleteWorkflow(workflowId);
+  }
 });
 
   test('POST /api/projects — SOLO 模式 agentId 不存在应 400', async (t) => {
@@ -888,21 +942,108 @@ test('POST /api/projects — projectDir 用 home 下的真实目录应 200', asy
   db.close();
 });
 
+test('POST /api/projects — 主理人 metadata 经项目详情完整回读', async (t) => {
+  if (!await pingServer()) return t.skip();
+  const [agentsResponse, toolsResponse] = await Promise.all([
+    fetch(`${BASE}/api/agents`, { signal: AbortSignal.timeout(5_000) }),
+    fetch(`${BASE}/api/tools`, { signal: AbortSignal.timeout(5_000) }),
+  ]);
+  assert.equal(agentsResponse.status, 200);
+  assert.equal(toolsResponse.status, 200);
+  const agents = (await agentsResponse.json()).active ?? [];
+  const tools = (await toolsResponse.json()).custom ?? [];
+  const enabledCliTools = new Set(
+    tools
+      .filter((tool) => tool.type === 'cli' && tool.enabled !== false)
+      .map((tool) => tool.name),
+  );
+  const executableCliAgents = agents.filter((agent) =>
+    agent.enabled !== false
+    && agent.executor === 'cli'
+    && typeof agent.cliTool === 'string'
+    && enabledCliTools.has(agent.cliTool)
+    && typeof agent.cliModel === 'string'
+    && agent.cliModel.trim()
+  );
+  const worker = executableCliAgents.find((agent) => agent.role === 'worker');
+  const manager = executableCliAgents.find((agent) =>
+    agent.id !== worker?.id && agent.role !== 'worker'
+  ) ?? executableCliAgents.find((agent) => agent.id !== worker?.id);
+  if (!manager || !worker) {
+    return t.skip('没有两个可复用的已配置 CLI Agent');
+  }
+  const projectDir = mkdtempSync(join(tmpdir(), 'manager-smoke-project-'));
+  let projectId;
+
+  try {
+    const created = await fetch(`${BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'manager roundtrip',
+        initialMessage: '完成一个可验证任务',
+        projectDir,
+        mode: 'manager',
+        agentId: manager.id,
+        thinking: false,
+        autoApprove: 'prompt',
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    const project = await created.json();
+    assert.equal(created.status, 200, JSON.stringify(project));
+    projectId = project.id;
+
+    const detailResponse = await fetch(
+      `${BASE}/api/projects/${encodeURIComponent(project.id)}`,
+      { signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(detailResponse.status, 200);
+    const detail = await detailResponse.json();
+    assert.equal(detail.project.metadata.mode, 'manager');
+    assert.equal(detail.project.metadata.managerAgentId, manager.id);
+    assert.equal(detail.project.metadata.projectDir, realpathSync(projectDir));
+    assert.equal(detail.project.metadata.thinking, false);
+    assert.equal(detail.project.metadata.autoApprove, 'prompt');
+    assert.ok([
+      'idle',
+      'deciding',
+      'executing',
+      'waiting_user',
+      'completed',
+      'error',
+    ].includes(detail.project.metadata.managerRuntime.status));
+    assert.deepEqual(detail.tasks, []);
+    assert.equal('workflowSnapshot' in detail.project.metadata, false);
+  } finally {
+    if (projectId) {
+      await fetch(`${BASE}/api/projects/${encodeURIComponent(projectId)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
 test('POST /api/projects — thinking + autoApprove 真存到 project.metadata(球球 review 2026-08-16 开关真接)', async (t) => {
   if (!await pingServer()) return t.skip();
+  const workflowId = await createNoAgentWorkflow();
   // 创建时显式传 thinking=false / autoApprove='never',验证 metadata 真存了
-  const r = await fetch(`${BASE}/api/projects`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: 'thinking + autoApprove 开关测试',
-      thinking: false,
-      autoApprove: 'never',
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(r.status, 200);
-  const project = await r.json();
+  let project;
+  try {
+    const r = await fetch(`${BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'thinking + autoApprove 开关测试',
+        thinking: false,
+        autoApprove: 'never',
+        workflowId,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(r.status, 200);
+    project = await r.json();
 
   // 从 db 直读 metadata 验证两个字段真存了
   const Database = (await import('better-sqlite3')).default;
@@ -918,6 +1059,9 @@ test('POST /api/projects — thinking + autoApprove 真存到 project.metadata(�
     db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(project.id);
     db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
     db.close();
+  }
+  } finally {
+    await deleteWorkflow(workflowId);
   }
 });
 
@@ -946,17 +1090,22 @@ test('POST /api/projects — autoApprove 非法值返回 400 且不创建项目'
 
 test('GET /api/projects/:id — 创建后再查 metadata 应包含 thinking/autoApprove', async (t) => {
   if (!await pingServer()) return t.skip();
-  const r = await fetch(`${BASE}/api/projects`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: 'roundtrip metadata',
-      thinking: true,
-      autoApprove: 'prompt',
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  const project = await r.json();
+  const workflowId = await createNoAgentWorkflow();
+  let project;
+  try {
+    const r = await fetch(`${BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'roundtrip metadata',
+        thinking: true,
+        autoApprove: 'prompt',
+        workflowId,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(r.status, 200);
+    project = await r.json();
 
   const Database = (await import('better-sqlite3')).default;
   const db = new Database(SMOKE_DB_PATH);
@@ -974,10 +1123,14 @@ test('GET /api/projects/:id — 创建后再查 metadata 应包含 thinking/auto
     db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
     db.close();
   }
+  } finally {
+    await deleteWorkflow(workflowId);
+  }
 });
 
 test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和文件', async (t) => {
   if (!await pingServer()) { t.skip('dev server 不通'); return; }
+  const workflowId = await createNoAgentWorkflow();
   const projectDir = mkdtempSync(join(tmpdir(), 'smoke-delete-project-'));
   const markerPath = join(projectDir, '保留文件.txt');
   writeFileSync(markerPath, '删除项目记录时不能删除文件');
@@ -989,6 +1142,7 @@ test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和�
       body: JSON.stringify({
         title: 'smoke-delete-project',
         projectDir,
+        workflowId,
       }),
       signal: AbortSignal.timeout(5000),
     });
@@ -1009,6 +1163,7 @@ test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和�
     assert.equal(existsSync(projectDir), true);
     assert.equal(existsSync(markerPath), true);
   } finally {
+    await deleteWorkflow(workflowId);
     rmSync(projectDir, { recursive: true, force: true });
   }
 });

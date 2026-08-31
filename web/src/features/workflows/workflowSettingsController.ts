@@ -3,7 +3,7 @@ import type {
   WorkflowGraph,
   WorkflowWriteInput,
 } from '../../api/client';
-import type { WorkflowAgentOption, WorkflowProviderOption } from './WorkflowInspector';
+import type { WorkflowAgentOption } from './WorkflowInspector';
 import {
   cloneWorkflowGraph,
   createWorkflowGraph,
@@ -30,7 +30,6 @@ type WorkflowSource = Pick<
 
 export interface WorkflowSettingsState {
   workflows: WorkflowDefinition[];
-  providers: WorkflowProviderOption[];
   agents: WorkflowAgentOption[];
   selectedId: string;
   draft: WorkflowDraft;
@@ -53,8 +52,7 @@ export type WorkflowSettingsAction =
       token: number;
       baseRevision: number;
       workflows: WorkflowDefinition[];
-      providers: WorkflowProviderOption[];
-        agents: WorkflowAgentOption[];
+      agents: WorkflowAgentOption[];
       preferredId?: string;
     }
   | { type: 'loadFailed'; token: number }
@@ -89,7 +87,6 @@ export interface WorkflowSettingsDependencies {
   now: () => number;
   load: () => Promise<{
     workflows: WorkflowDefinition[];
-    providers: WorkflowProviderOption[];
     agents: WorkflowAgentOption[];
   }>;
   layout: (graph: WorkflowGraph) => Promise<WorkflowGraph>;
@@ -182,16 +179,6 @@ export function prepareWorkflowSave(draft: WorkflowDraft): {
   };
 }
 
-export function workflowProviderLabel(
-  providerId: string,
-  providers?: WorkflowProviderOption[],
-): string {
-  if (!providerId) return '未选择 Provider';
-  const provider = providers?.find(candidate => candidate.id === providerId);
-  if (!provider) return `${providerId}（Provider 不可用）`;
-  return provider.model ? `${provider.id} · ${provider.model}` : provider.id;
-}
-
 export function workflowAfterDelete(
   workflows: WorkflowDefinition[],
   deletedId: string,
@@ -202,7 +189,6 @@ export function workflowAfterDelete(
 export function createWorkflowSettingsState(seed = Date.now()): WorkflowSettingsState {
   return {
     workflows: [],
-    providers: [],
     agents: [],
     selectedId: '',
     draft: createWorkflowDraft(seed),
@@ -247,7 +233,6 @@ export function workflowSettingsReducer(
         return {
           ...state,
           workflows: action.workflows,
-          providers: action.providers,
           agents: action.agents,
           loading: false,
         };
@@ -259,8 +244,7 @@ export function workflowSettingsReducer(
         return {
           ...state,
           workflows: action.workflows,
-          providers: action.providers,
-            agents: action.agents,
+          agents: action.agents,
           selectedId: '',
           loading: false,
         };
@@ -269,8 +253,7 @@ export function workflowSettingsReducer(
       return {
         ...state,
         workflows: action.workflows,
-        providers: action.providers,
-          agents: action.agents,
+        agents: action.agents,
         selectedId: target.id,
         draft,
         validationErrors: validateWorkflowDraft(draft.graph),
@@ -467,8 +450,7 @@ export function createWorkflowSettingsController(
           token,
           baseRevision,
           workflows: result.workflows,
-          providers: result.providers,
-            agents: result.agents,
+          agents: result.agents,
           preferredId,
         });
         return { ok: true, title: '流程已加载' };
@@ -661,9 +643,6 @@ export function createWorkflowSettingsController(
       );
       if (!persisted) {
         return { ok: false, title: '当前流程尚未保存' };
-      }
-      if (persisted.builtIn) {
-        return { ok: false, title: '内置流程不能删除' };
       }
       try {
         await dependencies.delete(persisted.id);

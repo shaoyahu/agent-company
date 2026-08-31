@@ -13,7 +13,7 @@ import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tools, type ToolContext, type ToolResult } from './tools.js';
 import type { ToolDefinition } from '../llm/types.js';
-import { safeFetch } from '../utils/safeFetch.js';
+import { readResponseText, safeFetch } from '../utils/safeFetch.js';
 import {
   CustomToolRepo,
   type StoredCustomTool,
@@ -99,7 +99,7 @@ async function executeHttp(
     // 球球 review C4: HTTP custom tool 接受 user-configured URL,必须 SSRF deny-list
     // (User 在 Web UI 配的 URL,可能是任意公网也可能是内网;内网全部拒)
     const res = await safeFetch(url, init, { timeoutMs: timeout });
-    const text = await res.text();
+    const text = await readResponseText(res, 1024 * 1024);
     const ok = res.ok;
     return {
       success: ok,
@@ -217,20 +217,20 @@ const REGISTERED_NAMES = new Set<string>();
  */
 function registerOne(t: StoredCustomTool): void {
   if (!t.enabled) return;
-  if (REGISTERED_NAMES.has(t.name)) {
-    // 重名(应该被 unique 约束阻止,但防一手) — 跳过
-    return;
+  if (t.type === 'shell') {
+    throw new Error('自定义 Shell 工具已禁用');
+  }
+  if (REGISTERED_NAMES.has(t.name) || tools.getDefinition(t.name)) {
+    throw new Error(`工具名称 '${t.name}' 已被占用`);
   }
   const def =
     t.type === 'http'
       ? buildHttpDefinition(t)
-      : t.type === 'shell'
-      ? buildShellDefinition(t)
       : buildPromptDefinition(t);
 
   const handler = async (input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     if (t.type === 'http') return executeHttp(t.config as HttpToolConfig, input);
-    if (t.type === 'shell') return executeShell(t.config as ShellToolConfig, input, ctx);
+    void ctx;
     return executePrompt(t.config as PromptToolConfig, input);
   };
 
@@ -313,6 +313,7 @@ export async function testCustomTool(
   const toolCtx: ToolContext = {
     cwd: ctx.cwd,
     companyRoot: ctx.companyRoot,
+    projectId: 'test',
     agentId: 'test',
     taskId: 'test',
   };

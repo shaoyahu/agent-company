@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
+import { buildCliEnvironment } from './cliEnvironment.js';
 import type {
   CliModelsParser,
   CliToolConfig,
@@ -87,6 +88,10 @@ export function clearCliModelsCache(): void {
   cache.clear();
 }
 
+function isSlashModelCommand(command: string): boolean {
+  return /^\/[A-Za-z][\w-]*(?:\s+.*)?$/.test(command.trim());
+}
+
 function cacheKey(tool: StoredCustomTool): string {
   return `${tool.id}:${tool.updatedAt}:${JSON.stringify(tool.config)}`;
 }
@@ -135,18 +140,21 @@ export async function discoverCliModels(
   }
 
   const result = await new Promise<CliModelsResult>((resolve) => {
-    const args = tokenizeArgs(config.modelsCommand!);
+    const modelCommand = config.modelsCommand!.trim();
+    const slashCommand = isSlashModelCommand(modelCommand);
+    const args = slashCommand ? [] : tokenizeArgs(modelCommand);
     const child = spawn(config.command, args, {
-      env: { ...process.env, ...(config.env ?? {}) },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildCliEnvironment(config.env),
+      stdio: [slashCommand ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (value: CliModelsResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(value);
     };
     const append = (current: string, chunk: unknown) =>
@@ -178,7 +186,7 @@ export async function discoverCliModels(
         finish({ available: false, models: [], cached: false, error: `CLI '${tool.name}' 模型解析失败: ${error.message}` });
       }
     });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill();
       finish({
         available: false,
@@ -187,6 +195,9 @@ export async function discoverCliModels(
         error: `CLI '${tool.name}' 模型探测超时(${timeoutMs}ms)`,
       });
     }, timeoutMs);
+    if (slashCommand) {
+      child.stdin?.end(`${modelCommand}\n`);
+    }
   });
 
   cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, result });

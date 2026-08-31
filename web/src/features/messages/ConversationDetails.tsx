@@ -87,6 +87,9 @@ export function ConversationDetails({
         agent.role,
       ].some((value) => value?.toLowerCase().includes(query));
     });
+  const schedulerAgent = conversation.schedulerMode === 'agent'
+    ? agents.find((agent) => agent.id === conversation.schedulerAgentId)
+    : undefined;
 
   useEffect(() => {
     setProfileTitle(conversation.title || '');
@@ -247,7 +250,7 @@ export function ConversationDetails({
         />
       </div>
       <div className="messages-details-content">
-        <section className="messages-detail-section messages-profile-editor">
+        <section className="messages-detail-section messages-context-section messages-profile-editor">
           <div className="messages-detail-section-head">
             <span>资料</span>
             {editingProfile ? (
@@ -374,7 +377,7 @@ export function ConversationDetails({
           </div>
         </section>
 
-        <section className="messages-detail-section">
+        <section className="messages-detail-section messages-context-section">
           <div className="messages-detail-section-head">
             <span>Agent 调度</span>
             <Button
@@ -395,7 +398,38 @@ export function ConversationDetails({
           </div>
         </section>
 
-        <section className="messages-detail-section">
+        {conversation.kind === 'group' && (
+          <section className="messages-detail-section messages-context-section">
+            <div className="messages-detail-section-head">
+              <span>调度器</span>
+            </div>
+            {conversation.schedulerMode === 'llm' ? (
+              <div className="messages-scheduler-summary">
+                <div className="messages-detail-label">LLM</div>
+                <div className="messages-detail-value">{conversation.schedulerLlm || '未配置'}</div>
+                <div className="messages-detail-label">提示词</div>
+                <div className="messages-scheduler-prompt-view">
+                  {conversation.schedulerPrompt || '使用默认群聊调度规则'}
+                </div>
+              </div>
+            ) : conversation.schedulerMode === 'agent' ? (
+              <div className="messages-scheduler-summary">
+                <div className="messages-detail-label">Agent</div>
+                <div className="messages-detail-value">
+                  {schedulerAgent?.name || conversation.schedulerAgentId || '未配置'}
+                </div>
+                <div className="messages-detail-label">提示词</div>
+                <div className="messages-scheduler-prompt-view">
+                  {schedulerAgent?.systemPrompt || '该 Agent 的提示词不可用'}
+                </div>
+              </div>
+            ) : (
+              <div className="messages-detail-meta">未配置调度器</div>
+            )}
+          </section>
+        )}
+
+        <section className="messages-detail-section messages-context-section">
           <div className="messages-detail-section-head">
             <span>成员</span>
             <span className="messages-detail-head-actions">
@@ -440,7 +474,7 @@ export function ConversationDetails({
                         : agent?.department || member.memberId}
                     </small>
                   </span>
-                  {member.memberType === 'agent' && !agentMissing && (
+                  {conversation.kind === 'group' && member.memberType === 'agent' && !agentMissing && (
                     <span
                       className={`messages-member-status is-${stateMeta.tone}`}
                       title={stateMeta.label}
@@ -471,7 +505,7 @@ export function ConversationDetails({
         </section>
 
         {conversation.kind === 'group' && addMembersOpen && (
-          <section className="messages-detail-section">
+          <section className="messages-detail-section messages-context-section">
             <div className="messages-detail-section-head">
               <span>添加成员</span>
               <UserPlus size={14} />

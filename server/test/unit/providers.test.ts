@@ -16,6 +16,7 @@ before(() => truncateAll());
 function make(id: string, over: Partial<StoredProvider> = {}): StoredProvider {
   return {
     id,
+    displayName: id,
     type: 'anthropic',
     apiKey: 'test-key-' + id,
     endpoint: 'https://api.example.com/v1/messages',
@@ -35,9 +36,10 @@ test('ProviderRepo.list 空表返 []', () => {
 test('ProviderRepo.upsert 插入新 provider,get 拿得到', () => {
   truncateAll();
   const repo = new ProviderRepo();
-  repo.upsert(make('a'));
+  repo.upsert(make('a', { displayName: '阿里通义' }));
   const got = repo.get('a')!;
   assert.equal(got.id, 'a');
+  assert.equal(got.displayName, '阿里通义');
   assert.equal(got.model, 'claude-test');
   assert.equal(got.enabled, true);
 });
@@ -90,4 +92,11 @@ test('ProviderRepo.upsert 不带 endpoint 也能存(undefined)', () => {
   repo.upsert({ ...make('no-ep'), endpoint: undefined });
   const got = repo.get('no-ep')!;
   assert.equal(got.endpoint, undefined);
+});
+
+test('ProviderRepo.upsert 不带 displayName 时用 id 兼容旧数据', () => {
+  truncateAll();
+  const repo = new ProviderRepo();
+  repo.upsert(make('legacy-provider'));
+  assert.equal(repo.get('legacy-provider')!.displayName, 'legacy-provider');
 });

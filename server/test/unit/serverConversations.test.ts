@@ -20,6 +20,7 @@ let repo: ConversationRepo;
 let messages: ConversationMessage[];
 let updates: string[];
 let deletions: string[];
+let historyChanges: string[];
 let groupNotifications: string[];
 let messageOrder: string[];
 let runtimeHooks: string[];
@@ -137,6 +138,7 @@ before(async () => {
       runtime.removeConversation(conversationId);
     },
     onConversationUpdated: (conversationId) => updates.push(conversationId),
+    onConversationHistoryChanged: (conversationId) => historyChanges.push(conversationId),
     onConversationDeleted: (conversationId) => deletions.push(conversationId),
   });
   await app.ready();
@@ -154,6 +156,7 @@ beforeEach(() => {
   messages = [];
   updates = [];
   deletions = [];
+  historyChanges = [];
   groupNotifications = [];
   messageOrder = [];
   runtimeHooks = [];
@@ -316,6 +319,38 @@ test('创建群聊必须回传隐藏调度器配置且调度器 Agent 不进入�
     detail.members.map((member: { memberId: string }) => member.memberId),
     ['boss', 'agent-a', 'agent-b'],
   );
+});
+
+test('创建 LLM 调度群聊可保存自定义提示词，Agent 调度拒绝该字段', async () => {
+  const llm = await app.inject({
+    method: 'POST',
+    url: '/api/conversations',
+    payload: {
+      kind: 'group',
+      title: '自定义提示词群聊',
+      agentIds: ['agent-a', 'agent-b'],
+      schedulerMode: 'llm',
+      schedulerLlm: 'llm',
+      schedulerPrompt: '仅在话题已回答且没有新观点时暂停。',
+    },
+  });
+  assert.equal(llm.statusCode, 200, llm.body);
+  assert.equal(llm.json().schedulerPrompt, '仅在话题已回答且没有新观点时暂停。');
+
+  const agent = await app.inject({
+    method: 'POST',
+    url: '/api/conversations',
+    payload: {
+      kind: 'group',
+      title: 'Agent 提示词群聊',
+      agentIds: ['agent-a', 'agent-b'],
+      schedulerMode: 'agent',
+      schedulerAgentId: 'agent-c',
+      schedulerPrompt: '不应允许',
+    },
+  });
+  assert.equal(agent.statusCode, 400, agent.body);
+  assert.match(agent.json().error, /不能配置调度器 LLM 或提示词/);
 });
 
 test('创建校验 direct、group、Agent 存在启用且不重复', async () => {
@@ -560,12 +595,26 @@ test('消息发送固定 boss、落库后回调，并支持分页回读', async 
   const send = await app.inject({
     method: 'POST',
     url: `/api/conversations/${detail.id}/messages`,
-    payload: { content: '  大家好  ' },
+    payload: {
+      content: '  大家好  ',
+      attachments: [{
+        name: 'eye.png',
+        size: 3,
+        mimeType: 'image/png',
+        contentBase64: 'YWJj',
+      }],
+    },
   });
   assert.equal(send.statusCode, 200, send.body);
   assert.equal(send.json().senderId, 'boss');
   assert.equal(send.json().senderType, 'human');
   assert.equal(send.json().content, '大家好');
+  assert.deepEqual(send.json().attachments, [{
+    name: 'eye.png',
+    size: 3,
+    mimeType: 'image/png',
+    contentBase64: 'YWJj',
+  }]);
   assert.equal(messages.length, 1);
   assert.deepEqual(groupNotifications, [detail.id]);
   assert.deepEqual(messageOrder, [
@@ -586,6 +635,12 @@ test('消息发送固定 boss、落库后回调，并支持分页回读', async 
   });
   assert.equal(page.statusCode, 200, page.body);
   assert.deepEqual(page.json().map((message: { sequence: number }) => message.sequence), [1]);
+  assert.deepEqual(page.json()[0].attachments, [{
+    name: 'eye.png',
+    size: 3,
+    mimeType: 'image/png',
+    contentBase64: 'YWJj',
+  }]);
 
   const forged = await app.inject({
     method: 'POST',
@@ -594,6 +649,87 @@ test('消息发送固定 boss、落库后回调，并支持分页回读', async 
   });
   assert.equal(forged.statusCode, 400);
   assert.match(forged.json().error, /发送者/);
+});
+
+test('消息回退与重新生成端点返回截断后的历史并广播变更', async () => {
+  runtime.stop();
+  const rollbackConversation = await app.inject({
+    method: 'POST',
+    url: '/api/conversations',
+    payload: { kind: 'direct', agentIds: ['agent-a'] },
+  });
+  const rollbackId = rollbackConversation.json().id as string;
+  repo.appendMessage({
+    id: 'rollback-human',
+    conversationId: rollbackId,
+    senderId: 'boss',
+    senderType: 'human',
+    content: '需要修改',
+    mentions: [],
+    attachments: [{
+      name: 'note.txt',
+      size: 4,
+      mimeType: 'text/plain',
+      contentBase64: 'dGVzdA==',
+    }],
+  });
+  repo.appendMessage({
+    id: 'rollback-agent',
+    conversationId: rollbackId,
+    senderId: 'agent-a',
+    senderType: 'agent',
+    content: '旧回答',
+    mentions: [],
+  });
+
+  const rollback = await app.inject({
+    method: 'DELETE',
+    url: `/api/conversations/${rollbackId}/messages/rollback-human/rollback`,
+  });
+  assert.equal(rollback.statusCode, 200, rollback.body);
+  assert.equal(rollback.json().rolledBackMessage.content, '需要修改');
+  assert.deepEqual(rollback.json().messages, []);
+
+  const regenerateConversation = repo.create({
+    id: 'regenerate-direct',
+    kind: 'direct',
+    title: '重新生成',
+    agentIds: ['agent-b'],
+  });
+  repo.appendMessage({
+    id: 'regenerate-human',
+    conversationId: regenerateConversation.id,
+    senderId: 'boss',
+    senderType: 'human',
+    content: '换个回答',
+    mentions: [],
+  });
+  repo.claimPending(regenerateConversation.id, 'agent-b', 'regenerate-batch');
+  repo.appendAgentReplyAndCompleteBatch({
+    id: 'regenerate-agent',
+    batchId: 'regenerate-batch',
+    conversationId: regenerateConversation.id,
+    agentId: 'agent-b',
+    content: '旧回答',
+  });
+
+  const regenerate = await app.inject({
+    method: 'POST',
+    url: `/api/conversations/${regenerateConversation.id}/messages/regenerate-agent/regenerate`,
+  });
+  assert.equal(regenerate.statusCode, 200, regenerate.body);
+  assert.equal(regenerate.json().triggerSequence, 1);
+  assert.deepEqual(
+    regenerate.json().messages.map((message: ConversationMessage) => message.id),
+    ['regenerate-human'],
+  );
+  assert.equal(repo.hasPending(regenerateConversation.id, 'agent-b'), true);
+  assert.deepEqual(historyChanges, [rollbackId, regenerateConversation.id]);
+  assert.deepEqual(groupNotifications, [regenerateConversation.id]);
+  assert.deepEqual(runtimeHooks, [
+    `remove-conversation:${rollbackId}`,
+    `remove-conversation:${regenerateConversation.id}`,
+  ]);
 });
 
 test('消息接口从正文解析 mentions 并按当前 enabled 成员过滤去重 hostile', async () => {
@@ -851,7 +987,7 @@ test('会话和 Agent 暂停恢复 endpoint 写后回读', async () => {
   ]);
 });
 
-test('新人类消息只解除 limit 自动暂停，不解除 manual 暂停', async () => {
+test('新人类消息解除 limit 和 scheduler 自动暂停，不解除 manual 暂停', async () => {
   const limited = await createGroup();
   repo.setConversationPaused(limited.id, true, 'limit');
   const resumeLimited = await app.inject({
@@ -863,6 +999,19 @@ test('新人类消息只解除 limit 自动暂停，不解除 manual 暂停', as
   assert.equal(repo.get(limited.id)?.paused, false);
   assert.equal(repo.get(limited.id)?.pauseReason, undefined);
   assert.ok(runtimeHooks.includes(`resume-conversation:${limited.id}`));
+
+  runtimeHooks = [];
+  const schedulerPaused = await createGroup();
+  repo.setConversationPaused(schedulerPaused.id, true, 'scheduler');
+  const resumeScheduler = await app.inject({
+    method: 'POST',
+    url: `/api/conversations/${schedulerPaused.id}/messages`,
+    payload: { content: '开始新的讨论话题' },
+  });
+  assert.equal(resumeScheduler.statusCode, 200, resumeScheduler.body);
+  assert.equal(repo.get(schedulerPaused.id)?.paused, false);
+  assert.equal(repo.get(schedulerPaused.id)?.pauseReason, undefined);
+  assert.ok(runtimeHooks.includes(`resume-conversation:${schedulerPaused.id}`));
 
   runtimeHooks = [];
   const manual = await createGroup();

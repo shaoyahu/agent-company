@@ -33,6 +33,7 @@ test('fileToProjectAttachment:剪贴板图片没有文件名时使用 png 文件
   assert.deepEqual(attachment, {
     name: '粘贴图片-1.png',
     size: 4,
+    mimeType: 'image/png',
     contentBase64: Buffer.from(bytes).toString('base64'),
   });
 });

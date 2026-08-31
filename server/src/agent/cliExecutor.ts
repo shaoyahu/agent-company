@@ -19,6 +19,7 @@
 
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from 'node:fs';
+import { buildCliEnvironment } from './cliEnvironment.js';
 import { CustomToolRepo, type CliToolConfig, type StoredCustomTool } from '../store/customTools.js';
 import type { AgentConfig, Task } from '../types/company.js';
 
@@ -53,6 +54,8 @@ export interface CliRunResult {
   oauthUrl?: string;
 }
 
+const MAX_OUTPUT_CHARS = 50_000;
+
 /** 在 chunk 里检测第一个 http(s):// 链接(忽略 ANSI 颜色码) */
 const URL_RE = /https?:\/\/[^\s\x1b]+/;
 function extractUrlFromChunk(chunk: string): string | undefined {
@@ -71,18 +74,12 @@ function extractUrlFromChunk(chunk: string): string | undefined {
  */
 function renderTemplate(tpl: string, vars: Record<string, string>): string {
   return tpl
-    .replace(/\{\{\s*([a-zA-Z0-9_]+)(?::(?:q|quote))?\s*\}\}/g, (_m, key: string, offset: number, full: string) => {
-      // 看后缀是 :q / :quote
-      // 简单办法:从 full 中取 token 块判断。但 ts regex replace 不易做。
-      // 退化:双 brace 暂不支持 quoting(目前用法是单 brace),保持空替换。
-      return vars[key] ?? '';
+    .replace(/\{\{\s*([a-zA-Z0-9_]+)(?::(q|quote))?\s*\}\}/g, (_m, key: string, quoteFlag?: string) => {
+      return renderTemplateValue(vars[key] ?? '', Boolean(quoteFlag));
     })
     .replace(/\{([a-zA-Z0-9_]+)(?::(q|quote))?\}/g, (_m, key: string, quoteFlag) => {
       const v = vars[key] ?? `{${key}}`;
-      if (!quoteFlag) return v;
-      // 单引号 escape: ' → '\''
-      const escaped = v.replace(/'/g, "'\\''");
-      return `'${escaped}'`;
+      return renderTemplateValue(v, Boolean(quoteFlag));
     });
 }
 
@@ -116,6 +113,11 @@ export function tokenizeArgs(s: string): string[] {
   }
   if (cur) out.push(cur);
   return out;
+}
+
+function renderTemplateValue(value: string, quote: boolean): string {
+  if (!quote) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** 把 argsTemplate + vars 变成 spawn 的 args 数组 */
@@ -273,6 +275,18 @@ export function runCliAgent(input: CliRunInput): Promise<CliRunResult> {
       });
       return;
     }
+    const timeoutMs = cfg.timeoutMs ?? 600_000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
+      resolve({
+        success: false,
+        output: 'timeoutMs 必须是 1 到 600000 之间的整数',
+        exitCode: null,
+        command: cfg.command,
+        args: [],
+        durationMs: Date.now() - start,
+      });
+      return;
+    }
 
     // 拼参数
     const model = input.modelOverride ?? input.agent.cliModel;
@@ -306,11 +320,11 @@ export function runCliAgent(input: CliRunInput): Promise<CliRunResult> {
     // 渲染后内容写到 child.stdin 然后 end(EOF),traecli 立即处理。
     // 没有 stdinTemplate 时,stdio 'ignore' 关 stdin(适用于纯 argv 模式)。
     const hasStdinTemplate = !!cfg.stdinTemplate;
-    const spawnEnv = { ...process.env, ...(cfg.env ?? {}) };
+    const spawnEnv = buildCliEnvironment(cfg.env);
     const child = spawn(cfg.command, args, {
       ...(input.projectDir ? { cwd: input.projectDir } : {}),
       env: spawnEnv,
-      timeout: cfg.timeoutMs ?? 600_000,
+      timeout: timeoutMs,
       stdio: hasStdinTemplate ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
     });
     if (hasStdinTemplate) {
@@ -319,12 +333,16 @@ export function runCliAgent(input: CliRunInput): Promise<CliRunResult> {
       child.stdin?.end(stdinText);
     }
 
+    const appendOutput = (current: string, chunk: unknown): string =>
+      current.length >= MAX_OUTPUT_CHARS
+        ? current
+        : (current + String(chunk)).slice(0, MAX_OUTPUT_CHARS);
     let stdout = '';
     let stderr = '';
     let oauthUrl: string | undefined;
     child.stdout?.on('data', (chunk) => {
       const s = chunk.toString('utf-8');
-      stdout += s;
+      stdout = appendOutput(stdout, s);
       // 球球 review 2026-08-16:spawn 期间检测 OAuth URL — traecli / claude / gh
       // 等 CLI 走 SSO / device flow 会打印 https://... 让用户去浏览器授权。
       // 第一次抓到的 URL 保留(后续 chunk 不覆盖),close 时透出给前端。
@@ -335,7 +353,7 @@ export function runCliAgent(input: CliRunInput): Promise<CliRunResult> {
     });
     child.stderr?.on('data', (chunk) => {
       const s = chunk.toString('utf-8');
-      stderr += s;
+      stderr = appendOutput(stderr, s);
       if (!oauthUrl) {
         const url = extractUrlFromChunk(s);
         if (url) oauthUrl = url;

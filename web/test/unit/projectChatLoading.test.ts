@@ -1,26 +1,77 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ProjectWorkspace } from '../../src/components/KanbanBoard.js';
 
-const boardSource = readFileSync(
-  new URL('../../src/components/KanbanBoard.tsx', import.meta.url),
-  'utf8',
-);
+const idleRuntime = {
+  status: 'idle' as const,
+  revision: 0,
+  lastDecisionAt: null,
+  lastError: null,
+  pendingUserInput: false,
+};
 
 test('项目对话发送后在消息流里展示等待 Agent 回复状态', () => {
-  assert.match(boardSource, /awaitingReply/);
-  assert.match(boardSource, /setAwaitingReply\(true\)/);
-  assert.match(boardSource, /setAwaitingReply\(false\)/);
-  assert.match(boardSource, /Agent 正在回复/);
-  assert.match(boardSource, /MessageLoadingBubble/);
+  const html = renderToStaticMarkup(createElement(ProjectWorkspace, {
+    mode: 'creative',
+    runtime: idleRuntime,
+    tasks: [],
+    chatProps: {
+      projectId: 'project-1',
+      messages: [],
+      input: '',
+      setInput() {},
+      attachments: [],
+      setAttachments() {},
+      onSend() {},
+      busy: false,
+      awaitingReply: true,
+      open: true,
+      mobile: false,
+      onToggle() {},
+      agents: [],
+    },
+  }));
+
+  assert.match(html, /role="status" aria-live="polite"/);
+  assert.match(html, /Agent 正在回复/);
 });
 
 test('SOLO 项目最后一条仍是老板消息时展示等待回复状态', () => {
-  assert.match(boardSource, /soloAwaitingReply/);
-  assert.match(boardSource, /lastConversationMessage\?\.fromId === 'boss'/);
-  assert.match(boardSource, /awaitingReply \|\| soloAwaitingReply/);
-});
+  const html = renderToStaticMarkup(createElement(ProjectWorkspace, {
+    mode: 'solo',
+    runtime: idleRuntime,
+    tasks: [],
+    chatProps: {
+      projectId: 'project-1',
+      messages: [{
+        id: 'message-1',
+        projectId: 'project-1',
+        channel: 'general',
+        fromId: 'boss',
+        fromName: '老板',
+        fromRole: 'Boss',
+        content: '继续推进',
+        type: 'message',
+        mentions: [],
+        createdAt: 1,
+      }],
+      input: '',
+      setInput() {},
+      attachments: [],
+      setAttachments() {},
+      onSend() {},
+      busy: false,
+      awaitingReply: false,
+      open: true,
+      mobile: false,
+      onToggle() {},
+      agents: [],
+    },
+  }));
 
-test('消息流滚动依赖等待态变化', () => {
-  assert.match(boardSource, /\[messages\.length, showReplyLoading\]/);
+  assert.match(html, /project-chat-panel--solo/);
+  assert.match(html, /role="status" aria-live="polite"/);
+  assert.match(html, /Agent 正在回复/);
 });

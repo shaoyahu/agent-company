@@ -119,10 +119,12 @@ export function ConversationList({
               key={conversation.id}
               type="button"
               className={[
+                'messages-conversation',
                 'messages-conversation-item',
                 active ? 'is-active' : '',
                 conversation.pinned ? 'is-pinned' : '',
               ].filter(Boolean).join(' ')}
+              aria-current={conversation.id === activeId ? 'page' : undefined}
               onClick={() => onSelect(conversation.id)}
               onContextMenu={(event) => {
                 event.preventDefault();
@@ -133,7 +135,8 @@ export function ConversationList({
                 });
               }}
             >
-              <span className="messages-conversation-icon">
+              <span className="messages-conversation-active-rail" aria-hidden="true" />
+              <span className="messages-conversation-icon messages-conversation-kind-icon">
                 {conversation.avatar
                   ? renderAgentAvatar(conversation.avatar, { size: 28, fontSize: 14 })
                   : conversation.kind === 'group' ? '群' : '聊'}

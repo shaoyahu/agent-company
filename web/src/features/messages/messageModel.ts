@@ -54,6 +54,32 @@ export function mergeConversationMessage(
   return [...byId.values()].sort((left, right) => left.sequence - right.sequence);
 }
 
+export function mergeConversationMessageDelta(
+  messages: ConversationMessage[],
+  event: {
+    conversationId: string;
+    messageId: string;
+    senderId: string;
+    content: string;
+    createdAt: number;
+  },
+): ConversationMessage[] {
+  const current = messages.find((message) => message.id === event.messageId);
+  const nextSequence = current?.sequence
+    ?? Math.max(0, ...messages.map((message) => message.sequence)) + 1;
+  return mergeConversationMessage(messages, {
+    id: event.messageId,
+    conversationId: event.conversationId,
+    sequence: nextSequence,
+    senderId: event.senderId,
+    senderType: 'agent',
+    content: event.content,
+    mentions: [],
+    attachments: [],
+    createdAt: event.createdAt,
+  });
+}
+
 export function getParticipantStateMeta(state: unknown): ParticipantStateMeta {
   return typeof state === 'string'
     ? STATE_META.get(state) ?? IDLE_META

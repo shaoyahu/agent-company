@@ -27,11 +27,29 @@ const sizes: Record<Size, { padding: string; fontSize: number; height: string; g
   lg: { padding: '0 18px', fontSize: 15, height: '42px', gap: 9 },
 };
 
-export function Button({ variant = 'secondary', size = 'md', icon, iconRight, loading, children, disabled, style, ...rest }: ButtonProps) {
+export function Button({
+  variant = 'secondary',
+  size = 'md',
+  icon,
+  iconRight,
+  loading,
+  children,
+  disabled,
+  style,
+  className,
+  ...rest
+}: ButtonProps) {
   const s = sizes[size];
   return (
     <button
       {...rest}
+      className={[
+        'ui-button',
+        `ui-button--${variant}`,
+        `ui-button--${size}`,
+        className,
+      ].filter(Boolean).join(' ')}
+      data-loading={loading || undefined}
       disabled={disabled || loading}
       style={{
         ...variants[variant],

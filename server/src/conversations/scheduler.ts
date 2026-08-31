@@ -170,7 +170,9 @@ export function createConversationScheduler(
         messages: [
           {
             role: 'system',
-            content: schedulerAgent?.systemPrompt || '你是隐藏群聊调度器，只能按协议返回调度结果。',
+            content: schedulerAgent?.systemPrompt
+              || input.conversation.schedulerPrompt
+              || '你是隐藏群聊调度器，只能按协议返回调度结果。',
           },
           { role: 'user', content: buildPrompt(input, schedulerAgent) },
         ],

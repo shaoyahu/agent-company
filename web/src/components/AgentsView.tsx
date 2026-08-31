@@ -503,6 +503,7 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
                           const active = a.id === selectedAgentId;
                           const checked = selectedAgentIds.has(a.id);
                         const provider = company.providers.find((p: any) => p.id === a.llm);
+                        const providerLabel = provider ? (provider.displayName || provider.id) : a.llm;
                         const providerModelTone = provider ? TAG_TONE_FOR_MODEL(provider.model) : 'neutral';
                         return (
                           <div
@@ -644,7 +645,7 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                               {a.llm && (
                                 <Tag tone={providerModelTone} size="xs" mono>
-                                  {a.llm}
+                                  {providerLabel}
                                 </Tag>
                               )}
                               <Tag tone="neutral" size="xs" mono>
@@ -817,7 +818,14 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
               )}
 
               <DetailRow label="部门" value={selectedAgentDept ? `${selectedAgentDept.name} (${selectedAgent.department})` : selectedAgent.department} />
-              <DetailRow label="LLM" value={selectedAgent.llm} mono />
+              <DetailRow
+                label="LLM"
+                value={(() => {
+                  const provider = company.providers.find((p: any) => p.id === selectedAgent.llm);
+                  return provider ? `${provider.displayName || provider.id} (${provider.model})` : selectedAgent.llm;
+                })()}
+                mono
+              />
 
               {/* 工具列表 */}
               <div style={{ marginTop: 12 }}>
@@ -841,7 +849,7 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
                 </div>
               </div>
 
-              {/* System Prompt */}
+              {/* 岗位说明 */}
               {selectedAgent.systemPrompt && (
                 <div style={{ marginTop: 12 }}>
                   <div
@@ -855,7 +863,7 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
                       marginBottom: 6,
                     }}
                   >
-                    // System Prompt
+                    // 岗位说明
                   </div>
                   <pre
                     style={{
@@ -915,7 +923,11 @@ export function AgentsView({ company }: { company: { providers: any[]; agents: a
           llmProviders={company.providers}
           onSave={async a => {
             try {
-              await api.upsertAgent(a);
+              if (showAgentEditor.mode === 'edit' && showAgentEditor.agent?.id) {
+                await api.updateAgent(showAgentEditor.agent.id, a);
+              } else {
+                await api.createAgent(a);
+              }
             } catch (error: any) {
               toast.push({ title: '保存失败', description: error.message || '未知错误', tone: 'danger' });
               return;
@@ -1403,7 +1415,7 @@ function AgentEditor({ existing, mode, departments, llmProviders, onSave, onCanc
       avatar: t.emoji,
       description: t.description,
       executor: (t as any).executor ?? 'llm',
-      cliTool: (t as any).cliTool ?? (t as any).executor === 'cli' ? a.cliTool : undefined,
+      cliTool: (t as any).cliTool ?? ((t as any).executor === 'cli' ? a.cliTool : undefined),
       cliModel: undefined,
     });
     setShowTemplatePicker(false);
@@ -1617,7 +1629,7 @@ function AgentEditor({ existing, mode, departments, llmProviders, onSave, onCanc
                   options={
                     llmProviders.length === 0
                       ? [{ value: '', label: '(先到设置添加 LLM)', disabled: true }]
-                      : llmProviders.map((p: any) => ({ value: p.id, label: `${p.id} (${p.model})` }))
+                      : llmProviders.map((p: any) => ({ value: p.id, label: `${p.displayName || p.id} (${p.model})` }))
                   }
                 />
               </div>
@@ -1718,8 +1730,8 @@ function AgentEditor({ existing, mode, departments, llmProviders, onSave, onCanc
           </div>
 
           <Textarea
-            label="System Prompt"
-            hint="定义这个 agent 是谁、干什么、风格"
+            label="岗位说明"
+            hint="高优先级持久约束，用于明确角色边界、职责和工作方式"
             mono
             value={a.systemPrompt}
             onChange={e => setA({ ...a, systemPrompt: e.target.value })}
@@ -2280,7 +2292,7 @@ function CompanyTemplatePicker({
                   onChange={v => v && bulkSetLlm(v)}
                   options={llmProviders.map((p: any) => ({
                     value: p.id,
-                    label: `${p.id} (${p.model})`,
+                    label: `${p.displayName || p.id} (${p.model})`,
                   }))}
                   placeholder="(选个 LLM 一次性给所有 agent)"
                 />
@@ -2323,7 +2335,7 @@ function CompanyTemplatePicker({
                       onChange={v => updateAgentLlm(a.id, v)}
                       options={llmProviders.map((p: any) => ({
                         value: p.id,
-                        label: `${p.id} (${p.model})`,
+                        label: `${p.displayName || p.id} (${p.model})`,
                       }))}
                     />
                   </div>

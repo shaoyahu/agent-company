@@ -10,6 +10,7 @@ import {
   api,
   type Agent,
   type ConversationDetail,
+  type ConversationMessage,
 } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { useToast } from '../../components/ui/Toast';
@@ -29,12 +30,14 @@ import {
   reduceConversationEvent,
 } from './conversationEvents';
 import {
+  getParticipantStateMeta,
   mergeConversationMessage,
 } from './messageModel';
+import type { ProjectAttachment } from '../dashboard/attachments';
 
 interface MessagesPageProps {
   agents: Agent[];
-  providers: Array<{ id: string; type: string; model: string }>;
+  providers: Array<{ id: string; displayName?: string; type: string; model: string }>;
   conversationId?: string;
   lastEvent: unknown;
   connected: boolean;
@@ -43,6 +46,22 @@ interface MessagesPageProps {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '未知错误';
+}
+
+async function writeClipboardText(value: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  if (!copied) throw new Error('浏览器未提供剪贴板权限');
 }
 
 export function MessagesPage({
@@ -59,20 +78,27 @@ export function MessagesPage({
     createConversationEventState([], []));
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [composerValue, setComposerValue] = useState('');
+  const [composerAttachments, setComposerAttachments] = useState<ProjectAttachment[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [conversationLoading, setConversationLoading] = useState(false);
   const [conversationError, setConversationError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [messageActionPending, setMessageActionPending] = useState<string | null>(null);
   const [createKind, setCreateKind] = useState<'direct' | 'group' | null>(null);
   const [creating, setCreating] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const connectionGenerationRef = useRef(connectionGeneration);
+  const conversationIdRef = useRef(conversationId);
   const {
     conversations,
     messages,
     participantStates,
   } = eventState;
+
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
 
   const loadConversations = useCallback(async () => {
     setListLoading(true);
@@ -88,6 +114,82 @@ export function MessagesPage({
     } finally {
       setListLoading(false);
     }
+  }, []);
+
+  const refreshActiveConversation = useCallback(async (targetConversationId: string) => {
+    const [nextDetail, nextMessages] = await Promise.all([
+      api.conversation(targetConversationId),
+      api.conversationMessages(targetConversationId),
+    ]);
+    setDetail(nextDetail);
+    setEventState((current) => {
+      const mergedMessages = nextMessages.reduce(
+        (merged, message) => mergeConversationMessage(merged, message),
+        current.messages,
+      );
+      return {
+        ...current,
+        messages: mergedMessages,
+        handledMessageIds: new Set([
+          ...current.handledMessageIds,
+          ...mergedMessages.map((message) => message.id),
+        ]),
+      };
+    });
+  }, []);
+
+  const replaceConversationMessages = useCallback((nextMessages: ConversationMessage[]) => {
+    setEventState((current) => ({
+      ...current,
+      messages: nextMessages,
+      handledMessageIds: new Set([
+        ...current.handledMessageIds,
+        ...nextMessages.map((message) => message.id),
+      ]),
+    }));
+  }, []);
+
+  const pollConversationUntilReply = useCallback((targetConversationId: string, afterSequence: number) => {
+    let stopped = false;
+    let attempts = 0;
+    let timer: number | undefined;
+    const poll = async () => {
+      if (stopped) return;
+      attempts += 1;
+      if (conversationIdRef.current !== targetConversationId) return;
+      try {
+        const nextMessages = await api.conversationMessages(targetConversationId);
+        if (conversationIdRef.current !== targetConversationId) return;
+        setEventState((current) => {
+          const mergedMessages = nextMessages.reduce(
+            (merged, message) => mergeConversationMessage(merged, message),
+            current.messages,
+          );
+          return {
+            ...current,
+            messages: mergedMessages,
+            handledMessageIds: new Set([
+              ...current.handledMessageIds,
+              ...mergedMessages.map((message) => message.id),
+            ]),
+          };
+        });
+        if (nextMessages.some((message) =>
+          message.sequence > afterSequence && message.senderType === 'agent')) {
+          return;
+        }
+      } catch {
+        // WebSocket is the primary path; polling is only a best-effort refresh fallback.
+      }
+      if (attempts < 40) {
+        timer = window.setTimeout(poll, 500);
+      }
+    };
+    timer = window.setTimeout(poll, 500);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -199,17 +301,45 @@ export function MessagesPage({
           });
         });
     }
-      if (event.type === 'conversation_deleted') {
-        void loadConversations();
-        if (event.conversationId === conversationId && conversationId) {
-          setDetail(null);
-          setDetailsOpen(false);
-          setConversationError(null);
-          history.replaceState({}, '', '/messages');
-          window.dispatchEvent(new PopStateEvent('popstate'));
-        }
-        return;
+    if (
+      event.type === 'conversation_state'
+      && event.conversationId === conversationId
+      && event.state === 'idle'
+    ) {
+      void refreshActiveConversation(event.conversationId).catch((error) => {
+        toast.push({
+          title: '刷新会话失败',
+          description: errorMessage(error),
+          tone: 'danger',
+        });
+      });
+    }
+    if (event.type === 'conversation_deleted') {
+      void loadConversations();
+      if (event.conversationId === conversationId && conversationId) {
+        setDetail(null);
+        setDetailsOpen(false);
+        setConversationError(null);
+        history.replaceState({}, '', '/messages');
+        window.dispatchEvent(new PopStateEvent('popstate'));
       }
+      return;
+    }
+    if (event.type === 'conversation_history_changed') {
+      void loadConversations();
+      if (event.conversationId === conversationId && conversationId) {
+        void api.conversationMessages(conversationId)
+          .then(replaceConversationMessages)
+          .catch((error) => {
+            toast.push({
+              title: '刷新消息历史失败',
+              description: errorMessage(error),
+              tone: 'danger',
+            });
+          });
+      }
+      return;
+    }
     if (event.type === 'conversation_updated') {
       void loadConversations();
       if (event.conversationId === conversationId && conversationId) {
@@ -224,7 +354,14 @@ export function MessagesPage({
           });
       }
     }
-  }, [conversationId, lastEvent, loadConversations, toast]);
+  }, [
+    conversationId,
+    lastEvent,
+    loadConversations,
+    refreshActiveConversation,
+    replaceConversationMessages,
+    toast,
+  ]);
 
   useEffect(() => {
     const previousGeneration = connectionGenerationRef.current;
@@ -298,18 +435,36 @@ export function MessagesPage({
     }
   };
 
+  const commitSentMessage = (sent: ConversationMessage) => {
+    if (conversationIdRef.current !== sent.conversationId) return;
+    setEventState((current) => ({
+      ...current,
+      messages: mergeConversationMessage(current.messages, sent),
+      handledMessageIds: new Set(current.handledMessageIds).add(sent.id),
+    }));
+    pollConversationUntilReply(sent.conversationId, sent.sequence);
+  };
+
   const handleSend = async () => {
     const content = composerValue.trim();
-    if (!conversationId || !detail || conversationLoading || !content || sending) return;
+    if (
+      !conversationId
+      || !detail
+      || conversationLoading
+      || (!content && composerAttachments.length === 0)
+      || sending
+      || messageActionPending !== null
+    ) return;
     setSending(true);
     try {
-      const sent = await api.sendConversationMessage(conversationId, content);
-      setEventState((current) => ({
-        ...current,
-        messages: mergeConversationMessage(current.messages, sent),
-        handledMessageIds: new Set(current.handledMessageIds).add(sent.id),
-      }));
+      const sent = await api.sendConversationMessage(
+        conversationId,
+        content,
+        composerAttachments.length > 0 ? composerAttachments : undefined,
+      );
+      commitSentMessage(sent);
       setComposerValue('');
+      setComposerAttachments([]);
     } catch (error) {
       toast.push({
         title: '发送失败',
@@ -318,6 +473,101 @@ export function MessagesPage({
       });
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleCopyMessage = async (message: ConversationMessage) => {
+    try {
+      await writeClipboardText(message.content);
+      toast.push({ title: '已复制消息', tone: 'ok' });
+    } catch (error) {
+      toast.push({
+        title: '复制失败',
+        description: errorMessage(error),
+        tone: 'danger',
+      });
+    }
+  };
+
+  const handleRollbackMessage = async (message: ConversationMessage) => {
+    if (!conversationId || sending || messageActionPending !== null) return;
+    const accepted = await confirm({
+      title: '回退消息',
+      message: '将删除这条用户消息及其后的所有消息，并把内容放回输入框。是否继续？',
+      confirmText: '回退',
+      danger: true,
+    });
+    if (!accepted) return;
+
+    setMessageActionPending(`rollback:${message.id}`);
+    try {
+      const result = await api.rollbackConversationMessage(conversationId, message.id);
+      if (conversationIdRef.current !== conversationId) return;
+      replaceConversationMessages(result.messages);
+      setComposerValue(result.rolledBackMessage.content);
+      setComposerAttachments(result.rolledBackMessage.attachments ?? []);
+      await loadConversations();
+    } catch (error) {
+      toast.push({
+        title: '回退失败',
+        description: errorMessage(error),
+        tone: 'danger',
+      });
+    } finally {
+      setMessageActionPending(null);
+    }
+  };
+
+  const handleResendMessage = async (message: ConversationMessage) => {
+    if (!conversationId || sending || messageActionPending !== null) return;
+    setMessageActionPending(`resend:${message.id}`);
+    try {
+      const sent = await api.sendConversationMessage(
+        conversationId,
+        message.content,
+        message.attachments,
+      );
+      commitSentMessage(sent);
+    } catch (error) {
+      toast.push({
+        title: '重新发送失败',
+        description: errorMessage(error),
+        tone: 'danger',
+      });
+    } finally {
+      setMessageActionPending(null);
+    }
+  };
+
+  const handleRegenerateMessage = async (message: ConversationMessage) => {
+    if (!conversationId || sending || messageActionPending !== null) return;
+    const hasLaterMessages = messages.some((candidate) =>
+      candidate.sequence > message.sequence);
+    if (hasLaterMessages) {
+      const accepted = await confirm({
+        title: '重新生成回答',
+        message: '将删除这条 Agent 消息及其后的所有消息，然后重新生成回答。是否继续？',
+        confirmText: '重新生成',
+        danger: true,
+      });
+      if (!accepted) return;
+    }
+
+    setMessageActionPending(`regenerate:${message.id}`);
+    try {
+      const result = await api.regenerateConversationMessage(conversationId, message.id);
+      if (conversationIdRef.current !== conversationId) return;
+      replaceConversationMessages(result.messages);
+      pollConversationUntilReply(conversationId, result.triggerSequence);
+      await loadConversations();
+    } catch (error) {
+      toast.push({
+        title: '重新生成失败',
+        description: errorMessage(error),
+        tone: 'danger',
+      });
+    } finally {
+      setMessageActionPending(null);
     }
   };
 
@@ -330,6 +580,22 @@ export function MessagesPage({
     );
     return agents.filter((agent) => memberIds.has(agent.id));
   }, [agents, detail]);
+
+  const directAgentStatus = useMemo(() => {
+    if (!detail || detail.kind !== 'direct') return null;
+    const member = detail.members.find((candidate) => candidate.memberType === 'agent');
+    if (!member) return null;
+    const agent = agents.find((candidate) => candidate.id === member.memberId);
+    const state = detail.paused || member.paused
+      ? 'paused'
+      : participantStates.get(member.memberId)?.state;
+    const meta = getParticipantStateMeta(state);
+    return {
+      name: agent?.name?.trim() || member.memberId,
+      label: meta.label,
+      tone: meta.tone,
+    };
+  }, [agents, detail, participantStates]);
 
   const updateDetail = (next: ConversationDetail) => {
     setDetail(next);
@@ -391,11 +657,12 @@ export function MessagesPage({
 
   return (
     <div
-      className="messages-layout"
+      className="messages-layout messages-workbench"
+      data-details-open={detailsOpen && !!detail}
       data-connected={connected}
       data-has-event={lastEvent != null}
     >
-      <aside className="messages-list-pane">
+      <aside className="messages-list-pane messages-pane">
         <ConversationList
           conversations={conversations}
           activeId={conversationId}
@@ -411,7 +678,7 @@ export function MessagesPage({
             void handleDeleteConversation(conversation.id)}
         />
       </aside>
-      <main className="messages-chat-pane">
+      <main className="messages-chat-pane messages-pane">
         {!conversationId ? (
           <div className="messages-empty-selection">
             <div className="messages-pane-title">请选择一个会话</div>
@@ -419,7 +686,7 @@ export function MessagesPage({
           </div>
         ) : (
           <>
-            <header className="messages-chat-header">
+            <header className="messages-chat-header messages-pane-header">
               <div>
                 <div className="messages-eyebrow">
                   {detail?.kind === 'group' ? '群聊' : '私聊'}
@@ -447,20 +714,28 @@ export function MessagesPage({
               agents={agents}
               loading={conversationLoading}
               error={conversationError}
+              activeAction={sending ? 'send' : messageActionPending}
+              onCopy={(message) => void handleCopyMessage(message)}
+              onRollback={(message) => void handleRollbackMessage(message)}
+              onResend={(message) => void handleResendMessage(message)}
+              onRegenerate={(message) => void handleRegenerateMessage(message)}
             />
             <ConversationComposer
               value={composerValue}
               agents={mentionAgents}
               sending={sending}
-              disabled={!detail || conversationLoading}
+              disabled={!detail || conversationLoading || messageActionPending !== null}
+              directAgentStatus={directAgentStatus}
               onChange={setComposerValue}
+              attachments={composerAttachments}
+              onAttachmentsChange={setComposerAttachments}
               onSend={() => void handleSend()}
             />
           </>
         )}
       </main>
       {detailsOpen && detail && (
-        <aside className="messages-details-pane">
+        <aside className="messages-details-pane messages-pane">
           <ConversationDetails
             conversation={detail}
             agents={agents}

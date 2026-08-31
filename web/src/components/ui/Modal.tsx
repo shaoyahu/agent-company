@@ -1,11 +1,13 @@
 import type { ReactNode } from 'react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
+import { modalStack, nextModalFocusIndex } from './modalStack';
 
 interface ModalProps {
   open: boolean;
   onClose: () => void;
   title?: ReactNode;
+  ariaLabel?: string;
   /** 顶部 status bar 的元数据(像 IDE breadcrumb) */
   breadcrumb?: ReactNode;
   /** 底部 footer 的右侧操作区 */
@@ -36,6 +38,24 @@ const sizeMap = {
   full: { w: 1200, h: 760 },
 } as const;
 
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'a[href]',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function modalFocusables(shell: HTMLElement): HTMLElement[] {
+  return [...shell.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)]
+    .filter(element => (
+      !element.hasAttribute('hidden')
+      && element.getAttribute('aria-hidden') !== 'true'
+      && element.closest('[inert], [aria-hidden="true"]') === null
+    ));
+}
+
 function resolveHeight(h: ModalProps['height'], defaultH: number): number | string {
   if (h === undefined) return defaultH;
   if (h === 'auto') return 'auto';
@@ -47,17 +67,84 @@ function resolveHeight(h: ModalProps['height'], defaultH: number): number | stri
   return h;
 }
 
-export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', height, children }: ModalProps) {
+export function Modal({
+  open,
+  onClose,
+  title,
+  ariaLabel,
+  breadcrumb,
+  footer,
+  size = 'md',
+  height,
+  children,
+}: ModalProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  const modalId = useId();
+  const titleId = `${modalId}-title`;
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
+    const previousFocus = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    const shell = shellRef.current;
+    if (!shell) return;
+    modalStack.register(modalId, shell);
+    const focusFrame = window.requestAnimationFrame(() => {
+      if (!modalStack.isTop(modalId)) return;
+      if (shell.contains(document.activeElement)) return;
+      const focusTarget = shell.querySelector<HTMLElement>('[autofocus]')
+        ?? modalFocusables(shell)[0]
+        ?? shell;
+      focusTarget.focus();
+    });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Tab' && modalStack.isTop(modalId)) {
+        const shell = shellRef.current;
+        if (!shell) return;
+        const focusables = modalFocusables(shell);
+        const activeIndex = focusables.indexOf(
+          document.activeElement as HTMLElement,
+        );
+        const nextIndex = nextModalFocusIndex(
+          focusables.length,
+          activeIndex,
+          e.shiftKey,
+        );
+        if (nextIndex !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          focusables[nextIndex]?.focus();
+          return;
+        }
+        if (focusables.length === 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          shell.focus();
+          return;
+        }
+      }
+      if (modalStack.handleEscape(
+        modalId,
+        e.key,
+        () => onCloseRef.current(),
+      )) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      window.cancelAnimationFrame(focusFrame);
+      window.removeEventListener('keydown', onKey);
+      const wasTop = modalStack.isTop(modalId);
+      modalStack.unregister(modalId);
+      if (wasTop && previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [modalId, open]);
 
   if (!open) return null;
 
@@ -67,7 +154,10 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
 
   return (
     <div
-      onClick={onClose}
+      className="modal-backdrop"
+      onClick={() => {
+        if (modalStack.isTop(modalId)) onClose();
+      }}
       style={{
         position: 'fixed',
         inset: 0,
@@ -82,6 +172,12 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
       }}
     >
       <div
+        ref={shellRef}
+        role="dialog"
+        aria-modal={modalStack.isTop(modalId) ? true : undefined}
+        aria-labelledby={title ? titleId : undefined}
+        aria-label={title ? undefined : ariaLabel ?? '对话框'}
+        tabIndex={-1}
         onClick={e => e.stopPropagation()}
         className="modal-shell"
         style={{
@@ -105,6 +201,7 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
         {/* 顶部 status bar — flexShrink:0,保持稳定 */}
         {(title || breadcrumb) && (
           <div
+            className="modal-header"
             style={{
               padding: '12px 20px',
               background: 'var(--surface-2)',
@@ -117,6 +214,7 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
             }}
           >
             <div
+              className="modal-header__breadcrumb"
               style={{
                 fontSize: 12,
                 fontFamily: 'var(--font-mono)',
@@ -131,9 +229,11 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
             >
               {breadcrumb}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            <div className="modal-header__actions" style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
               {title && (
                 <div
+                  id={titleId}
+                  className="modal-header__title"
                   style={{
                     fontSize: 13,
                     fontWeight: 600,
@@ -145,6 +245,7 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
                 </div>
               )}
               <button
+                className="modal-header__close"
                 onClick={onClose}
                 aria-label="关闭"
                 style={{
@@ -185,6 +286,7 @@ export function Modal({ open, onClose, title, breadcrumb, footer, size = 'md', h
         {/* 底部 footer — flexShrink:0 */}
         {footer && (
           <div
+            className="modal-footer"
             style={{
               padding: '12px 20px',
               background: 'var(--surface)',

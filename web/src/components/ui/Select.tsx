@@ -30,10 +30,16 @@ interface SelectProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'val
 }
 
 type MenuPosition = {
-  top: number;
+  top?: number;
+  bottom?: number;
   left: number;
   width: number;
+  maxHeight: number;
 };
+
+const MENU_GAP = 6;
+const VIEWPORT_GUTTER = 8;
+const MAX_MENU_HEIGHT = 280;
 
 export function Select({
   value,
@@ -83,12 +89,26 @@ export function Select({
     const trigger = triggerRef.current;
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom - VIEWPORT_GUTTER;
+    const spaceAbove = rect.top - VIEWPORT_GUTTER;
+    const placement = spaceBelow >= spaceAbove ? 'bottom' : 'top';
+    const availableSpace = Math.max(
+      0,
+      (placement === 'bottom' ? spaceBelow : spaceAbove) - MENU_GAP,
+    );
+    const width = Math.min(rect.width, Math.max(0, window.innerWidth - VIEWPORT_GUTTER * 2));
+    const left = Math.min(
+      Math.max(VIEWPORT_GUTTER, rect.left),
+      Math.max(VIEWPORT_GUTTER, window.innerWidth - width - VIEWPORT_GUTTER),
+    );
     const selectedIndex = menuOptions.findIndex(option => option.value === value && !option.disabled);
     setActiveIndex(selectedIndex >= 0 ? selectedIndex : enabledIndexes[0] ?? -1);
     setMenuPosition({
-      top: rect.bottom + 6,
-      left: rect.left,
-      width: rect.width,
+      top: placement === 'bottom' ? rect.bottom + MENU_GAP : undefined,
+      bottom: placement === 'top' ? window.innerHeight - rect.top + MENU_GAP : undefined,
+      left,
+      width,
+      maxHeight: Math.min(MAX_MENU_HEIGHT, availableSpace),
     });
     setOpen(true);
   };
@@ -176,9 +196,10 @@ export function Select({
           position: 'fixed',
           zIndex: 1000,
           top: menuPosition.top,
+          bottom: menuPosition.bottom,
           left: menuPosition.left,
           width: menuPosition.width,
-          maxHeight: 280,
+          maxHeight: menuPosition.maxHeight,
           overflowY: 'auto',
           padding: 4,
           background: 'var(--surface)',

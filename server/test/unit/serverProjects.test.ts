@@ -1,321 +1,131 @@
-import { after, before, test } from 'node:test';
+import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WebSocket } from 'ws';
+import { AgentRuntime } from '../../src/agent/runtime.js';
 import { createServer } from '../../src/api/server.js';
+import { startAgentCompanyServer } from '../../src/bootstrap.js';
 import { LLMRegistry } from '../../src/llm/registry.js';
+import { ManagerRuntime } from '../../src/manager/runtime.js';
 import { Orchestrator } from '../../src/orchestrator/index.js';
-import { ConversationRepo } from '../../src/store/conversations.js';
 import { CustomToolRepo } from '../../src/store/customTools.js';
-import { getDB } from '../../src/store/db.js';
+import { closeDB, getDB } from '../../src/store/db.js';
 import { AgentRepo, DepartmentRepo } from '../../src/store/org.js';
-import { ProviderRepo } from '../../src/store/providers.js';
-import { ProjectRepo, TaskRepo } from '../../src/store/repository.js';
+import {
+  DeliverableRepo,
+  MessageRepo,
+  ProjectRepo,
+  TaskRepo,
+} from '../../src/store/repository.js';
 import { WorkflowRepo } from '../../src/store/workflows.js';
-import type {
-  CompanyConfig,
-  WorkflowRuntimeState,
-} from '../../src/types/company.js';
-import { linearWorkflowToGraph } from '../../src/workflows/graph.js';
+import type { AgentConfig, CompanyConfig } from '../../src/types/company.js';
 import type { WorkflowGraph } from '../../src/workflows/model.js';
 import { cleanupDB, freshDB } from '../helpers/db.js';
 
-let dbDir: string;
-let dbPath: string;
+let dbDir = '';
+let dbPath = '';
+const roots: string[] = [];
 
-function makeWorkflowGraph(stage = 'prd'): WorkflowGraph {
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      {
-        id: `stage-${stage}`,
-        type: 'stage',
-        stage,
-        templates: [{
-          phase: stage,
-          department: 'product',
-          assigneeHint: 'product-head',
-          title: '写需求',
-          promptTemplate: '写 {{title}} 的需求',
-          dependsOn: [],
-        }],
-      },
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: `stage-${stage}`, type: 'default' },
-      { id: 'edge-end', source: `stage-${stage}`, target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeShuffledLinearWorkflowGraph(): WorkflowGraph {
-  const prd = makeWorkflowGraph('prd').nodes[1]!;
-  const dev = makeWorkflowGraph('dev').nodes[1]!;
-  return {
-    version: 1,
-    nodes: [
-      { id: 'end', type: 'end' },
-      dev,
-      { id: 'start', type: 'start' },
-      prd,
-    ],
-    edges: [
-      { id: 'edge-end', source: dev.id, target: 'end', type: 'default' },
-      { id: 'edge-start', source: 'start', target: prd.id, type: 'default' },
-      { id: 'edge-next', source: prd.id, target: dev.id, type: 'default' },
-    ],
-  };
-}
-
-function makeHostileIdGraph(): WorkflowGraph {
-  return {
-    version: 1,
-    nodes: [
-      { id: '__proto__', type: 'start' },
-      { id: 'constructor', type: 'end' },
-    ],
-    edges: [{
-      id: '__proto__',
-      source: '__proto__',
-      target: 'constructor',
-      type: 'default',
-    }],
-  };
-}
-
-function makeHostileStageGraph(): WorkflowGraph {
-  const protoStage = makeWorkflowGraph('__proto__').nodes[1]!;
-  const constructorStage = makeWorkflowGraph('constructor').nodes[1]!;
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      protoStage,
-      constructorStage,
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: protoStage.id, type: 'default' },
-      {
-        id: 'edge-next',
-        source: protoStage.id,
-        target: constructorStage.id,
-        type: 'default',
-      },
-      { id: 'edge-end', source: constructorStage.id, target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeComplexWorkflowGraph(): WorkflowGraph {
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      { id: 'condition', type: 'condition' },
-      {
-        id: 'stage-prd',
-        type: 'stage',
-        stage: 'prd',
-        templates: [{
-          phase: 'prd',
-          department: 'product',
-          assigneeHint: 'product-head',
-          title: '写需求',
-          promptTemplate: '写 {{title}} 的需求',
-          dependsOn: [],
-        }],
-      },
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: 'condition', type: 'default' },
-      { id: 'edge-default', source: 'condition', target: 'end', type: 'default' },
-      {
-        id: 'edge-condition',
-        source: 'condition',
-        target: 'stage-prd',
-        type: 'condition',
-        condition: { type: 'stage_result', operator: 'success' },
-      },
-      { id: 'edge-end', source: 'stage-prd', target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeApprovalWorkflowGraph(): WorkflowGraph {
-  const approved = makeWorkflowGraph('approved').nodes[1]!;
-  const rejected = makeWorkflowGraph('rejected').nodes[1]!;
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      { id: 'approval', type: 'scheduler_approval', providerId: 'scheduler' },
-      approved,
-      rejected,
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: 'approval', type: 'default' },
-      { id: 'edge-approved', source: 'approval', target: approved.id, type: 'approved' },
-      { id: 'edge-rejected', source: 'approval', target: rejected.id, type: 'rejected' },
-      { id: 'edge-approved-end', source: approved.id, target: 'end', type: 'default' },
-      { id: 'edge-rejected-end', source: rejected.id, target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeLoopWorkflowGraph(): WorkflowGraph {
-  const stage = makeWorkflowGraph('retry').nodes[1]!;
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      stage,
-      {
-        id: 'loop',
-        type: 'loop',
-        targetNodeId: stage.id,
-        maxIterations: 3,
-        exitCondition: {
-          type: 'output_contains',
-          keyword: 'DONE',
-          caseSensitive: true,
-        },
-      },
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: stage.id, type: 'default' },
-      { id: 'edge-stage-loop', source: stage.id, target: 'loop', type: 'default' },
-      { id: 'edge-loop-back', source: 'loop', target: stage.id, type: 'loop_back' },
-      { id: 'edge-done', source: 'loop', target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeDuplicateStageWorkflowGraph(): WorkflowGraph {
-  const first = makeWorkflowGraph('prd').nodes[1]!;
-  const second = {
-    ...first,
-    id: 'stage-prd-second',
-    templates: first.type === 'stage'
-      ? first.templates.map((template) => ({
-          ...template,
-          title: '复审需求',
-          promptTemplate: '复审 {{title}} 的需求',
-        }))
-      : [],
-  };
-  return {
-    version: 1,
-    nodes: [
-      { id: 'start', type: 'start' },
-      first,
-      second,
-      { id: 'end', type: 'end' },
-    ],
-    edges: [
-      { id: 'edge-start', source: 'start', target: first.id, type: 'default' },
-      { id: 'edge-next', source: first.id, target: second.id, type: 'default' },
-      { id: 'edge-end', source: second.id, target: 'end', type: 'default' },
-    ],
-  };
-}
-
-function makeIntegrationCompany(): CompanyConfig {
-  return {
-    name: '接口测试公司',
-    boss: '球球',
-    departments: [
-      { id: 'product', name: '产品', head: 'a-product-head' },
-      { id: 'dev', name: '研发', head: 'a-dev-head' },
-    ],
-    agents: [
-      {
-        id: 'a-product-head',
-        name: '产品负责人',
-        department: 'product',
-        role: 'head',
-        llm: 'p1',
-        systemPrompt: '',
-        tools: [],
-      },
-      {
-        id: 'a-dev-head',
-        name: '研发负责人',
-        department: 'dev',
-        role: 'head',
-        llm: 'p1',
-        systemPrompt: '',
-        tools: [],
-      },
-    ],
-    llm_providers: [],
-  };
-}
-
-function fakeProvider(id: string, responses: string[] = ['任务完成']) {
-  let calls = 0;
-  const nextText = () => responses[Math.min(calls++, responses.length - 1)] ?? '任务完成';
+function agent(id = 'default-agent'): AgentConfig {
   return {
     id,
-    type: 'openai' as const,
-    get calls() {
-      return calls;
-    },
-    async chat() {
+    name: '默认 Agent',
+    department: '研发',
+    role: 'worker',
+    llm: 'test-llm',
+    systemPrompt: '',
+    tools: [],
+    enabled: true,
+  };
+}
+
+function fakeRegistry(enabled = true, requests?: any[][]): LLMRegistry {
+  const registry = new LLMRegistry();
+  (registry as any).providers.set('test-llm', {
+    id: 'test-llm',
+    type: 'openai',
+    async chat(request: { messages: any[] }) {
+      requests?.push(request.messages);
       return {
-        text: nextText(),
+        text: '任务完成',
         toolCalls: [],
-        stopReason: 'end_turn' as const,
+        stopReason: 'end_turn',
         usage: { inputTokens: 0, outputTokens: 0 },
       };
     },
-    async *stream() {
-      yield {
-        type: 'done' as const,
-        response: {
-          text: nextText(),
-          toolCalls: [],
-          stopReason: 'end_turn' as const,
-          usage: { inputTokens: 0, outputTokens: 0 },
-        },
-      };
-    },
+    async *stream() {},
+  });
+  (registry as any).metadata.set('test-llm', {
+    source: 'test',
+    enabled,
+    model: 'test-model',
+    type: 'openai',
+  });
+  return registry;
+}
+
+function graph(): WorkflowGraph {
+  return {
+    version: 1,
+    nodes: [
+      { id: 'start', type: 'start' },
+      {
+        id: 'stage',
+        type: 'stage',
+        stage: 'implementation',
+        name: '实现',
+        description: '',
+        agentId: '',
+        inputNodeIds: ['start'],
+        prompt: '完成实现',
+      },
+      { id: 'end', type: 'end' },
+    ],
+    edges: [
+      { id: 'start-stage', source: 'start', target: 'stage', type: 'default' },
+      { id: 'stage-end', source: 'stage', target: 'end', type: 'default' },
+    ],
   };
 }
 
-async function makeIntegrationServer(
-  schedulerResponses?: string[],
+async function makeServer(
+  agents: AgentConfig[] = [agent()],
+  requests?: any[][],
+  managerRuntime?: {
+    start(projectId: string): Promise<void>;
+    onUserMessage(projectId: string): Promise<void>;
+  },
 ) {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'workflow-api-integration-'));
-  const registry = new LLMRegistry();
-  const workerProvider = fakeProvider('p1');
-  (registry as any).providers.set('p1', workerProvider);
-  (registry as any).metadata.set('p1', {
-    source: 'test',
-    enabled: true,
-    model: 'worker-model',
-    type: 'openai',
-  });
-  const schedulerProvider = schedulerResponses
-    ? fakeProvider('scheduler', schedulerResponses)
-    : undefined;
-  if (schedulerProvider) {
-    (registry as any).providers.set('scheduler', schedulerProvider);
-    (registry as any).metadata.set('scheduler', {
-      source: 'test',
-      enabled: true,
-      model: 'scheduler-model',
-      type: 'openai',
-    });
-  }
-  const company = makeIntegrationCompany();
-  const orchestrator = new Orchestrator(registry, company, companyRoot);
+  const companyRoot = mkdtempSync(join(tmpdir(), 'agent-company-project-api-'));
+  roots.push(companyRoot);
+  const registry = fakeRegistry(true, requests);
+  const config: CompanyConfig = {
+    name: '测试公司',
+    boss: '球球',
+    departments: [{ id: '研发', name: '研发', head: '' }],
+    agents,
+    llm_providers: [],
+  };
+  const orchestrator = new Orchestrator(
+    registry,
+    config,
+    companyRoot,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    managerRuntime,
+  );
   const server = await createServer({
     orchestrator,
     llmRegistry: registry,
@@ -323,2880 +133,2180 @@ async function makeIntegrationServer(
     bossName: '球球',
     providerRepo: {} as any,
     configService: {
-      agents: () => company.agents,
-      departments: () => company.departments,
+      agents: () => agents,
+      departments: () => config.departments,
+      merged: () => config,
     } as any,
   }, { host: '127.0.0.1', port: 0 });
-  return {
-    companyRoot,
-    orchestrator,
-    schedulerProvider,
-    server,
-  };
+  return { companyRoot, orchestrator, registry, server };
 }
 
-before(() => {
+function waitForSocketEvent(
+  socket: WebSocket,
+  predicate: (event: Record<string, unknown>) => boolean,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      socket.off('message', onMessage);
+      reject(new Error('等待 WebSocket 事件超时'));
+    }, 2_000);
+    const onMessage = (data: WebSocket.RawData) => {
+      let event: unknown;
+      try {
+        event = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+      if (
+        typeof event !== 'object'
+        || event === null
+        || Array.isArray(event)
+        || !predicate(event as Record<string, unknown>)
+      ) return;
+      clearTimeout(timeout);
+      socket.off('message', onMessage);
+      resolve(event as Record<string, unknown>);
+    };
+    socket.on('message', onMessage);
+  });
+}
+
+function waitForSocketOpen(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.OPEN) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', reject);
+  });
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  message: string,
+  timeoutMs = 1_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+beforeEach(() => {
+  closeDB();
   ({ dir: dbDir, path: dbPath } = freshDB());
 });
 
 after(() => {
+  closeDB();
   cleanupDB(dbDir, dbPath);
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-test('POST /api/projects 将已验证创建契约传入 Orchestrator 并直接返回初始 metadata', async () => {
-  const externalDir = mkdtempSync(join(tmpdir(), 'server-project-contract-'));
-  const validatedDir = realpathSync(externalDir);
-  let receivedOptions: Record<string, unknown> | undefined;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      receivedOptions = options;
-      return {
-        id: 'project-contract',
-        title: options.title,
-        description: options.description,
-        boss: options.boss,
-        status: 'prd',
-        phase: 'prd',
-        createdAt: 1,
-        updatedAt: 1,
-        metadata: {
-          workflow: ['prd', 'design', 'dev', 'qa', 'delivery'],
-            workflowId: (options.workflow as any)?.id,
-            workflowName: (options.workflow as any)?.name,
-          projectDir: options.projectDir,
-          thinking: options.thinking,
-          autoApprove: options.autoApprove,
-        },
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: externalDir,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
+test('GET /api/workflows 返回可删除的标准软件开发流程', async () => {
+  const { server } = await makeServer();
   try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '创建契约',
-        projectDir: externalDir,
-        thinking: false,
-        autoApprove: 'never',
-        initialMessage: '请先看一下这个仓库',
-      },
-    });
+    const response = await server.app.inject({ method: 'GET', url: '/api/workflows' });
     assert.equal(response.statusCode, 200);
-    assert.deepEqual(receivedOptions, {
-      title: '创建契约',
-      description: undefined,
-      boss: '球球',
-        mode: 'creative',
-        workflow: receivedOptions?.workflow,
-      projectOwnerAgentId: undefined,
-      projectDir: validatedDir,
-      thinking: false,
-      autoApprove: 'never',
-      initialMessage: '请先看一下这个仓库',
-      initialTasks: undefined,
-      });
-      assert.equal((receivedOptions?.workflow as any)?.id, 'standard');
-    assert.deepEqual(response.json().metadata, {
-      workflow: ['prd', 'design', 'dev', 'qa', 'delivery'],
-        workflowId: 'standard',
-        workflowName: '标准公司开发流程',
-      projectDir: validatedDir,
-      thinking: false,
-      autoApprove: 'never',
-    });
-  } finally {
-    await server.app.close();
-    rmSync(externalDir, { recursive: true, force: true });
-  }
-});
-
-test('POST /api/projects 传递 SOLO 模式到 Orchestrator', async () => {
-  let receivedOptions: Record<string, unknown> | undefined;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      receivedOptions = options;
-      return {
-        id: 'solo-project',
-        title: options.title,
-        description: options.description,
-        boss: options.boss,
-        status: 'dev',
-        phase: 'dev',
-        createdAt: 1,
-        updatedAt: 1,
-        metadata: {
-          mode: 'solo',
-          soloAgentId: options.projectOwnerAgentId,
-        },
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [{ id: 'a-frontend', name: '前端小李', department: 'dev', role: 'worker', llm: 'p1', systemPrompt: '', tools: [] }],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: 'SOLO 项目',
-        mode: 'solo',
-        agentId: 'a-frontend',
-      },
-    });
-
-    assert.equal(response.statusCode, 200);
-    assert.equal(receivedOptions?.mode, 'solo');
-    assert.equal(receivedOptions?.projectOwnerAgentId, 'a-frontend');
+    const workflow = response.json().workflows.find((item: { id: string }) => item.id === 'standard');
+    assert.equal(workflow.name, '标准软件开发流程');
+    assert.equal(workflow.builtIn, true);
+    assert.equal('stages' in workflow, false);
+    assert.equal('templates' in workflow, false);
+    assert.equal('legacyCompatible' in workflow, false);
   } finally {
     await server.app.close();
   }
 });
 
-test('DELETE /api/agents/:id 同步清理会话成员和未完成投递', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-agent-delete-sync-'));
-  const agentId = 'delete-sync-agent';
-  const peerId = 'delete-sync-peer';
-  new DepartmentRepo().upsert({
-    id: 'delete-sync-dept',
-    name: '删除同步部门',
-    head: '',
-  });
-  new AgentRepo().upsert({
-    id: agentId,
-    name: '待删除 Agent',
-    department: 'delete-sync-dept',
-    role: 'worker',
-    llm: 'llm-main',
-    systemPrompt: '',
-    tools: [],
-  });
-  new AgentRepo().upsert({
-    id: peerId,
-    name: '保留 Agent',
-    department: 'delete-sync-dept',
-    role: 'worker',
-    llm: 'llm-main',
-    systemPrompt: '',
-    tools: [],
-  });
-  const conversationRepo = new ConversationRepo();
-  const configuredAgents = [
-    {
-      id: agentId,
-      name: '待删除 Agent',
-      department: 'delete-sync-dept',
-      role: 'worker',
-      llm: 'llm-main',
-      systemPrompt: '',
-      tools: [],
-    },
-    {
-      id: peerId,
-      name: '保留 Agent',
-      department: 'delete-sync-dept',
-      role: 'worker',
-      llm: 'llm-main',
-      systemPrompt: '',
-      tools: [],
-    },
-  ];
-  const conversation = conversationRepo.create({
-    id: 'delete-sync-conversation',
-    kind: 'group',
-    title: '删除同步群聊',
-    agentIds: [agentId, peerId],
-    schedulerMode: 'llm',
-    schedulerLlm: 'llm-main',
-  });
-  conversationRepo.appendMessage({
-    id: 'delete-sync-message',
-    conversationId: conversation.id,
-    senderId: 'boss',
-    senderType: 'human',
-    content: '需要处理',
-    mentions: [],
-  });
-
-  const server = await createServer({
-    orchestrator: {
-      updateConfig() {},
-      getEvents() { return {}; },
-      bindEvents() {},
-    } as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => configuredAgents,
-      departments: () => [],
-      merged: () => ({ agents: configuredAgents, departments: [], providers: [] }),
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
+test('流程 CRUD 使用 Agent 驱动 graph 合约', async () => {
+  const { server } = await makeServer();
   try {
-    const response = await server.app.inject({
-      method: 'DELETE',
-      url: `/api/agents/${agentId}`,
-    });
-
-    assert.equal(response.statusCode, 200, response.body);
-    assert.deepEqual(response.json(), { ok: true });
-    assert.deepEqual(
-      conversationRepo.listMembers(conversation.id).map((member) => member.memberId),
-      ['boss', peerId],
-    );
-    const delivery = getDB().prepare(
-      `SELECT status, error FROM conversation_deliveries
-       WHERE conversation_id = ? AND agent_id = ?`,
-    ).get(conversation.id, agentId) as { status: string; error: string };
-    assert.deepEqual(delivery, { status: 'failed', error: 'Agent 已删除' });
-  } finally {
-    await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('POST /api/projects 把 initialMessage 写为首条老板消息', async () => {
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      return {
-        id: 'project-with-initial-message',
-        title: options.title,
-        description: options.description,
-        boss: options.boss,
-        status: 'prd',
-        phase: 'prd',
-        createdAt: 1,
-        updatedAt: 1,
-        metadata: { mode: 'creative' },
-      };
-    },
-    getProject(id: string) {
-      return id === 'project-with-initial-message'
-        ? {
-            id,
-            title: '新的创造项目',
-            description: undefined,
-            boss: '球球',
-            status: 'prd',
-            phase: 'prd',
-            createdAt: 1,
-            updatedAt: 1,
-            metadata: { mode: 'creative' },
-          }
-        : null;
-    },
-    listTasks() {
-      return [];
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '新的创造项目',
-        mode: 'creative',
-        workflowId: 'standard',
-        initialMessage: '先梳理这个仓库的技术栈',
-      },
-    });
-
-    assert.equal(response.statusCode, 200);
-    const detail = await server.app.inject({
-      method: 'GET',
-      url: '/api/projects/project-with-initial-message',
-    });
-    const messages = detail.json().messages as Array<{ fromId: string; content: string; type: string }>;
-    assert.equal(messages.some(m => m.fromId === 'boss' && m.content === '先梳理这个仓库的技术栈'), true);
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects SOLO 模式把 initialMessage 立即发送给 Agent', async () => {
-  const project = {
-    id: 'solo-created-with-initial-message',
-    title: '新的 SOLO 对话',
-    description: undefined,
-    boss: '球球',
-    status: 'dev',
-    phase: 'dev',
-    createdAt: 1,
-    updatedAt: 1,
-    metadata: {
-      mode: 'solo',
-      soloAgentId: 'a-frontend',
-    },
-  };
-  let providerCalled = false;
-  const orchestrator = {
-    async createProject() {
-      return project;
-    },
-    getProject(id: string) {
-      return id === project.id ? project : null;
-    },
-    listTasks() {
-      return [];
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: {
-      list: () => [],
-      get: (id: string) => id === 'p1'
-        ? {
-            async chat(req: any) {
-              providerCalled = true;
-              assert.equal(req.messages.some((m: any) => m.role === 'user' && m.content === '先阅读项目并告诉我怎么改'), true);
-              return {
-                text: '我已经开始阅读项目',
-                toolCalls: [],
-                stopReason: 'end_turn',
-                usage: { inputTokens: 3, outputTokens: 4 },
-              };
-            },
-          }
-        : undefined,
-    } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [{
-        id: 'a-frontend',
-        name: '前端小李',
-        department: 'dev',
-        role: 'worker',
-        llm: 'p1',
-        systemPrompt: '你是 SOLO 开发 agent',
-        tools: [],
-      }],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '新的 SOLO 对话',
-        mode: 'solo',
-        agentId: 'a-frontend',
-        initialMessage: '先阅读项目并告诉我怎么改',
-      },
-    });
-
-    assert.equal(response.statusCode, 200);
-    assert.equal(providerCalled, true);
-    const detail = await server.app.inject({
-      method: 'GET',
-      url: `/api/projects/${project.id}`,
-    });
-    const messages = detail.json().messages as Array<{ fromId: string; content: string; type: string }>;
-    assert.equal(messages.some(m => m.fromId === 'boss' && m.content === '先阅读项目并告诉我怎么改'), true);
-    assert.equal(messages.some(m => m.fromId === 'a-frontend' && m.content === '我已经开始阅读项目'), true);
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 创造模式不传递 agentId 作为项目 owner', async () => {
-  let receivedOptions: Record<string, unknown> | undefined;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      receivedOptions = options;
-      return {
-        id: 'creative-project',
-        title: options.title,
-        description: options.description,
-        boss: options.boss,
-        status: 'prd',
-        phase: 'prd',
-        createdAt: 1,
-        updatedAt: 1,
-        metadata: {
-          mode: 'creative',
-          workflowId: options.workflowId,
-        },
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [{ id: 'a-frontend', name: '前端小李', department: 'dev', role: 'worker', llm: 'p1', systemPrompt: '', tools: [] }],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '创造模式项目',
-        mode: 'creative',
-        agentId: 'a-frontend',
-        workflowId: 'standard',
-      },
-    });
-
-    assert.equal(response.statusCode, 200);
-    assert.equal(receivedOptions?.mode, 'creative');
-    assert.equal(receivedOptions?.projectOwnerAgentId, undefined);
-    assert.equal((receivedOptions?.workflow as any)?.id, 'standard');
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('WorkflowRepo 对 nodes 乱序的线性 graph 按边拓扑投影并完整回读', () => {
-  const repo = new WorkflowRepo();
-  const graph = makeShuffledLinearWorkflowGraph();
-  try {
-    const saved = repo.upsert({
-      id: 'repo-graph-flow',
-      name: 'Repo 图流程',
-      description: '完整回读',
-      graph,
-    } as any);
-
-    assert.deepEqual(saved.graph, graph);
-    assert.equal((saved as any).legacyCompatible, true);
-    assert.deepEqual(saved.stages, ['prd', 'dev']);
-    assert.deepEqual(Object.keys(saved.templates), ['prd', 'dev']);
-    assert.deepEqual(repo.get('repo-graph-flow')?.graph, graph);
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run('repo-graph-flow');
-  }
-});
-
-test('WorkflowRepo 对 hostile stage 名生成无损旧投影并持久化自有模板键', () => {
-  const repo = new WorkflowRepo();
-  const graph = makeHostileStageGraph();
-  const id = 'repo-hostile-stage-flow';
-
-  try {
-    const saved = repo.upsert({
-      id,
-      name: '特殊阶段名流程',
-      graph,
-    } as any);
-    const row = getDB().prepare(
-      `SELECT stages, templates FROM workflows WHERE id = ?`,
-    ).get(id) as { stages: string; templates: string };
-    const persistedTemplates = JSON.parse(row.templates);
-    const reloaded = repo.get(id);
-
-    assert.equal(saved.legacyCompatible, true);
-    assert.deepEqual(saved.stages, ['__proto__', 'constructor']);
-    for (const stage of saved.stages) {
-      assert.equal(Object.prototype.hasOwnProperty.call(saved.templates, stage), true, stage);
-      assert.equal(Object.prototype.hasOwnProperty.call(persistedTemplates, stage), true, stage);
-      assert.equal(
-        Object.prototype.hasOwnProperty.call(reloaded?.templates, stage),
-        true,
-        stage,
-      );
-      assert.deepEqual(saved.templates[stage], persistedTemplates[stage], stage);
-      assert.deepEqual(reloaded?.templates[stage], persistedTemplates[stage], stage);
-    }
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run(id);
-  }
-});
-
-test('WorkflowRepo 仅将 graph 为 NULL、空字符串或空白字符串的旧行转换为流程图', () => {
-  const stages = ['prd'];
-  const templates = {
-    prd: [{
-      phase: 'prd',
-      department: 'product',
-      assigneeHint: 'product-head',
-      title: '写需求',
-      promptTemplate: '写需求',
-      dependsOn: [],
-    }],
-  };
-  const cases = [
-    { id: 'legacy-null-graph', graph: null },
-    { id: 'legacy-empty-graph', graph: '' },
-    { id: 'legacy-blank-graph', graph: '   ' },
-  ];
-  const insert = getDB().prepare(
-    `INSERT INTO workflows (
-      id, name, description, stages, templates, graph, created_at, updated_at
-    ) VALUES (?, ?, NULL, ?, ?, ?, 1, 2)`,
-  );
-  for (const item of cases) {
-    insert.run(
-      item.id,
-      '旧 Repo 流程',
-      JSON.stringify(stages),
-      JSON.stringify(templates),
-      item.graph,
-    );
-  }
-
-  try {
-    for (const item of cases) {
-      const workflow = new WorkflowRepo().get(item.id);
-      assert.deepEqual(workflow?.graph, linearWorkflowToGraph(stages, templates), item.id);
-      assert.equal((workflow as any)?.legacyCompatible, true, item.id);
-    }
-  } finally {
-    getDB().prepare(
-      `DELETE FROM workflows WHERE id IN (?, ?, ?)`,
-    ).run(...cases.map((item) => item.id));
-  }
-});
-
-test('WorkflowRepo 对非 NULL 且非字符串的 graph 明确报损坏', () => {
-  const cases = [
-    { id: 'blob-graph-flow', graph: Buffer.from('{"version":1}') },
-  ];
-  const insert = getDB().prepare(
-    `INSERT INTO workflows (
-      id, name, description, stages, templates, graph, created_at, updated_at
-    ) VALUES (?, ?, NULL, '[]', '{}', ?, 1, 2)`,
-  );
-  for (const item of cases) {
-    insert.run(item.id, '损坏 graph 流程', item.graph);
-  }
-
-  try {
-    for (const item of cases) {
-      assert.throws(
-        () => new WorkflowRepo().get(item.id),
-        new RegExp(`流程“${item.id}”的 graph 字段损坏：必须是 JSON 字符串`),
-        item.id,
-      );
-    }
-  } finally {
-    getDB().prepare(
-      `DELETE FROM workflows WHERE id = ?`,
-    ).run(...cases.map((item) => item.id));
-  }
-});
-
-test('WorkflowRepo 对损坏 graph JSON 明确报错且不 fallback', () => {
-  getDB().prepare(
-    `INSERT INTO workflows (
-      id, name, description, stages, templates, graph, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    'broken-graph-flow',
-    '损坏流程',
-    null,
-    '["prd"]',
-    '{}',
-    '{bad json',
-    1,
-    2,
-  );
-
-  try {
-    assert.throws(
-      () => new WorkflowRepo().get('broken-graph-flow'),
-      /流程图 JSON 解析失败/,
-    );
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run('broken-graph-flow');
-  }
-});
-
-test('WorkflowRepo 对损坏的旧 stages/templates JSON 分别明确报错', () => {
-  const cases = [
-    {
-      id: 'broken-legacy-stages',
-      stages: '{bad json',
-      templates: '{}',
-      error: /流程“broken-legacy-stages”的旧 stages JSON 解析失败/,
-    },
-    {
-      id: 'broken-legacy-templates',
-      stages: '[]',
-      templates: '{bad json',
-      error: /流程“broken-legacy-templates”的旧 templates JSON 解析失败/,
-    },
-    {
-      id: 'invalid-legacy-stages-shape',
-      stages: 'null',
-      templates: '{}',
-      error: /流程“invalid-legacy-stages-shape”的旧 stages 数据损坏：必须是数组/,
-    },
-    {
-      id: 'invalid-legacy-templates-shape',
-      stages: '[]',
-      templates: '[]',
-      error: /流程“invalid-legacy-templates-shape”的旧 templates 数据损坏：必须是对象/,
-    },
-  ];
-  const insert = getDB().prepare(
-    `INSERT INTO workflows (
-      id, name, description, stages, templates, graph, created_at, updated_at
-    ) VALUES (?, ?, NULL, ?, ?, NULL, 1, 2)`,
-  );
-  for (const item of cases) {
-    insert.run(item.id, '损坏旧流程', item.stages, item.templates);
-  }
-
-  try {
-    for (const item of cases) {
-      assert.throws(
-        () => new WorkflowRepo().get(item.id),
-        item.error,
-        item.id,
-      );
-    }
-  } finally {
-    getDB().prepare(
-      `DELETE FROM workflows WHERE id IN (?, ?, ?, ?)`,
-    ).run(...cases.map((item) => item.id));
-  }
-});
-
-test('WorkflowRepo 完整回读复杂 graph 且不制造旧字段等价投影', () => {
-  const cases = [
-    { id: 'condition-graph-flow', graph: makeComplexWorkflowGraph() },
-    { id: 'approval-graph-flow', graph: makeApprovalWorkflowGraph() },
-    { id: 'loop-graph-flow', graph: makeLoopWorkflowGraph() },
-    { id: 'duplicate-stage-graph-flow', graph: makeDuplicateStageWorkflowGraph() },
-  ];
-  const repo = new WorkflowRepo();
-
-  try {
-    for (const item of cases) {
-      const saved = repo.upsert({
-        id: item.id,
-        name: '复杂图流程',
-        graph: item.graph,
-      } as any);
-      const row = getDB().prepare(
-        `SELECT stages, templates FROM workflows WHERE id = ?`,
-      ).get(item.id) as { stages: string; templates: string };
-
-      assert.deepEqual(saved.graph, item.graph, item.id);
-      assert.deepEqual(repo.get(item.id)?.graph, item.graph, item.id);
-      assert.equal((saved as any).legacyCompatible, false, item.id);
-      assert.deepEqual(JSON.parse(row.stages), [], item.id);
-      assert.deepEqual(JSON.parse(row.templates), {}, item.id);
-    }
-  } finally {
-    getDB().prepare(
-      `DELETE FROM workflows WHERE id IN (?, ?, ?, ?)`,
-    ).run(...cases.map((item) => item.id));
-  }
-});
-
-test('WorkflowRepo 拒绝无效 graph 并透出中文原因', () => {
-  const graph = { ...makeWorkflowGraph(), version: 2 };
-  assert.throws(
-    () => new WorkflowRepo().upsert({
-      id: 'invalid-repo-flow',
-      name: '无效 Repo 流程',
-      graph,
-    } as any),
-    /流程图版本必须为 1/,
-  );
-  assert.equal(new WorkflowRepo().get('invalid-repo-flow'), null);
-});
-
-test('GET /api/workflows 返回带 graph 的默认公司开发流程', async () => {
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'GET',
-      url: '/api/workflows',
-    });
-    assert.equal(response.statusCode, 200);
-    const body = response.json();
-    assert.equal(Array.isArray(body.workflows), true);
-    const workflow = body.workflows.find((item: any) => item.id === 'standard');
-    assert.equal(workflow?.builtIn, true);
-    assert.equal(workflow?.graph?.version, 1);
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/workflows 保存 graph 且 GET 完整回读', async () => {
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  const graph = makeWorkflowGraph();
-  try {
-    const response = await server.app.inject({
+    const create = await server.app.inject({
       method: 'POST',
       url: '/api/workflows',
-      payload: {
-        id: 'landing-flow',
-        name: '落地页流程',
-        description: '只跑 PRD 和前端',
-        graph,
-      },
+      payload: { id: 'implementation', name: '实现流程', graph: graph() },
     });
-    assert.equal(response.statusCode, 200);
-    assert.equal(response.json().workflow.id, 'landing-flow');
-    assert.deepEqual(response.json().workflow.graph, graph);
+    assert.equal(create.statusCode, 200);
+    assert.deepEqual(create.json().workflow.graph, graph());
 
     const list = await server.app.inject({ method: 'GET', url: '/api/workflows' });
-    const saved = list.json().workflows.find((item: any) => item.id === 'landing-flow');
-    assert.deepEqual(saved?.graph, graph);
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run('landing-flow');
-    await server.app.close();
-  }
-});
-
-test('POST 与 GET /api/workflows 对 hostile stage 名返回无损旧投影', async () => {
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  const id = 'api-hostile-stage-flow';
-  const graph = makeHostileStageGraph();
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id,
-        name: 'API 特殊阶段名流程',
-        graph,
-      },
-    });
-    assert.equal(response.statusCode, 200, response.body);
-    const posted = response.json().workflow;
-    assert.equal(posted.legacyCompatible, true);
-    assert.deepEqual(posted.stages, ['__proto__', 'constructor']);
-
-    const list = await server.app.inject({ method: 'GET', url: '/api/workflows' });
-    const listed = list.json().workflows.find((item: any) => item.id === id);
-    for (const workflow of [posted, listed]) {
-      for (const stage of ['__proto__', 'constructor']) {
-        assert.equal(
-          Object.prototype.hasOwnProperty.call(workflow.templates, stage),
-          true,
-          stage,
-        );
-        assert.deepEqual(
-          workflow.templates[stage],
-          graph.nodes.find((node) => node.type === 'stage' && node.stage === stage)?.templates,
-          stage,
-        );
-      }
-    }
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run(id);
-    await server.app.close();
-  }
-});
-
-test('POST /api/workflows 拒绝缺失、null、错误版本和断路 graph', async () => {
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  const cases = [
-    {
-      name: '缺失 graph',
-      payload: { id: 'missing-graph', name: '缺失图' },
-      error: /流程图必须是对象/,
-    },
-    {
-      name: 'graph 为 null',
-      payload: { id: 'null-graph', name: '空图', graph: null },
-      error: /流程图必须是对象/,
-    },
-    {
-      name: 'graph 为空字符串',
-      payload: { id: 'empty-graph', name: '空字符串图', graph: '' },
-      error: /流程图必须是对象/,
-    },
-    {
-      name: 'graph 为空白字符串',
-      payload: { id: 'blank-graph', name: '空白字符串图', graph: '   ' },
-      error: /流程图必须是对象/,
-    },
-    {
-      name: '错误版本',
-      payload: { id: 'wrong-version', name: '错误版本', graph: { ...makeWorkflowGraph(), version: 2 } },
-      error: /流程图版本必须为 1/,
-    },
-    {
-      name: '存在断路节点',
-      payload: {
-        id: 'disconnected-graph',
-        name: '断路图',
-        graph: {
-          ...makeWorkflowGraph(),
-          nodes: [
-            ...makeWorkflowGraph().nodes,
-            { id: 'orphan', type: 'end' },
-          ],
-        },
-      },
-      error: /start 无法到达节点/,
-    },
-  ];
-
-  try {
-    for (const item of cases) {
-      const response = await server.app.inject({
-        method: 'POST',
-        url: '/api/workflows',
-        payload: item.payload,
-      });
-      assert.equal(response.statusCode, 400, item.name);
-      assert.match(response.json().error, item.error, item.name);
-    }
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/workflows 安全处理 __proto__ 和 constructor 节点 ID', async () => {
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  const graph = makeHostileIdGraph();
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id: 'hostile-id-flow',
-        name: '特殊 ID 流程',
-        graph,
-      },
-    });
-    assert.equal(response.statusCode, 200, response.body);
-    assert.deepEqual(response.json().workflow.graph, graph);
-  } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run('hostile-id-flow');
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 将条件 graph 交给已接通的图运行时', async () => {
-  let createCalls = 0;
-  let receivedWorkflow: any;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      createCalls += 1;
-      receivedWorkflow = options.workflow;
-      return {
-        id: 'project-condition',
-        title: options.title,
-        boss: options.boss,
-        status: 'prd',
-        phase: 'prd',
-        metadata: {
-          workflowId: receivedWorkflow.id,
-          workflowName: receivedWorkflow.name,
-          workflowSnapshot: structuredClone(receivedWorkflow.graph),
-          workflowRuntime: {
-            currentNodeId: 'stage-prd',
-            nodeRuns: [],
-            loopCounts: {},
-            schedulerDecisions: [],
-          },
-        },
-        createdAt: 1,
-        updatedAt: 1,
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  new WorkflowRepo().upsert({
-    id: 'runtime-unsupported-flow',
-    name: '旧运行时不支持流程',
-    graph: makeComplexWorkflowGraph(),
-  } as any);
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '复杂流程项目',
-        mode: 'creative',
-        workflowId: 'runtime-unsupported-flow',
-      },
-    });
-
-    assert.equal(response.statusCode, 200, response.body);
-    assert.equal(createCalls, 1);
-    assert.equal(receivedWorkflow.id, 'runtime-unsupported-flow');
-    assert.equal(receivedWorkflow.legacyCompatible, false);
     assert.deepEqual(
-      response.json().metadata.workflowSnapshot,
-      makeComplexWorkflowGraph(),
+      list.json().workflows.find((item: { id: string }) => item.id === 'implementation').graph,
+      graph(),
     );
+
+    const remove = await server.app.inject({ method: 'DELETE', url: '/api/workflows/implementation' });
+    assert.equal(remove.statusCode, 200);
   } finally {
-    getDB().prepare(`DELETE FROM workflows WHERE id = ?`).run('runtime-unsupported-flow');
     await server.app.close();
   }
 });
 
-test('POST /api/projects 对审批流程缺失 Provider 返回中文 400', async () => {
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('缺失 Provider 时不应创建项目');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  new WorkflowRepo().upsert({
-    id: 'approval-missing-provider-flow',
-    name: '缺少 Provider 的审批流程',
-    graph: makeApprovalWorkflowGraph(),
-  } as any);
-
+test('更新工具拒绝 null 请求体，不抛出服务端错误', async () => {
+  const { server } = await makeServer();
   try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '审批项目',
-        mode: 'creative',
-        workflowId: 'approval-missing-provider-flow',
-      },
+    new CustomToolRepo().upsert({
+      id: 'tool-null-body',
+      name: '空请求体回归',
+      type: 'prompt',
+      description: '',
+      config: { template: '你好' },
+      enabled: true,
     });
-    assert.equal(response.statusCode, 400, response.body);
-    assert.match(
-      response.json().error,
-      /调度器 LLM “scheduler”不存在或不可用/,
-    );
-    assert.equal(createCalls, 0);
-  } finally {
-    getDB()
-      .prepare('DELETE FROM workflows WHERE id = ?')
-      .run('approval-missing-provider-flow');
-    await server.app.close();
-  }
-});
 
-test('POST /api/projects 对 LLM 条件和循环退出条件缺失 Provider 返回首个中文 400', async () => {
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('缺失 Provider 时不应创建项目');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  const graph = makeLoopWorkflowGraph();
-  const loop = graph.nodes.find((node) => node.type === 'loop');
-  assert.equal(loop?.type, 'loop');
-  if (loop?.type !== 'loop') assert.fail('测试流程缺少 loop 节点');
-  loop.exitCondition = {
-    type: 'llm_judgment',
-    providerId: 'missing-loop',
-    prompt: '判断是否退出',
-  };
-  const conditionNode = {
-    id: 'condition',
-    type: 'condition' as const,
-  };
-  graph.nodes.splice(1, 0, conditionNode);
-  const startEdge = graph.edges.find((edge) => edge.source === 'start');
-  assert.ok(startEdge);
-  startEdge.target = conditionNode.id;
-  graph.edges.push(
-    {
-      id: 'condition-stage',
-      source: conditionNode.id,
-      target: 'stage-retry',
-      type: 'condition',
-      condition: {
-        type: 'llm_judgment',
-        providerId: 'missing-condition',
-        prompt: '判断是否继续',
-      },
-    },
-    {
-      id: 'condition-end',
-      source: conditionNode.id,
-      target: 'end',
-      type: 'default',
-    },
-  );
-  new WorkflowRepo().upsert({
-    id: 'llm-provider-missing-flow',
-    name: '缺失 LLM Provider 流程',
-    graph,
-  } as any);
-
-  try {
     const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: 'LLM 条件 Provider 项目',
-        mode: 'creative',
-        workflowId: 'llm-provider-missing-flow',
-      },
-    });
-    assert.equal(response.statusCode, 400, response.body);
-    assert.match(
-      response.json().error,
-      /LLM 判断 Provider “missing-condition”不存在或不可用/,
-    );
-    assert.equal(createCalls, 0);
-  } finally {
-    getDB().prepare(
-      'DELETE FROM workflows WHERE id = ?',
-    ).run('llm-provider-missing-flow');
-    await server.app.close();
-  }
-});
-
-test('PUT 禁用审批 Provider 后 registry 清理且创建审批项目返回中文 400', async () => {
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('禁用审批 Provider 后不应创建项目');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-    updateConfig() {},
-  };
-  const registry = new LLMRegistry();
-  (registry as any).providers.set('scheduler', {
-    id: 'scheduler',
-    type: 'openai',
-  });
-  (registry as any).metadata.set('scheduler', {
-    source: 'db',
-    enabled: true,
-    model: 'approval-model',
-    type: 'openai',
-  });
-  const providerRepo = new ProviderRepo();
-  providerRepo.upsert({
-    id: 'scheduler',
-    type: 'openai',
-    apiKey: 'sk-test',
-    model: 'approval-model',
-    enabled: true,
-  });
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: registry,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  new WorkflowRepo().upsert({
-    id: 'approval-disabled-provider-flow',
-    name: '禁用 Provider 的审批流程',
-    graph: makeApprovalWorkflowGraph(),
-  } as any);
-
-  try {
-    const disabled = await server.app.inject({
       method: 'PUT',
-      url: '/api/providers/scheduler',
-      payload: { enabled: false },
-    });
-    assert.equal(disabled.statusCode, 200, disabled.body);
-    assert.equal(disabled.json().enabled, false);
-    assert.equal(registry.get('scheduler'), undefined);
-    assert.equal(registry.list().some((provider) => provider.id === 'scheduler'), false);
-    assert.equal((registry as any).metadata.has('scheduler'), false);
-
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '禁用 Provider 审批项目',
-        mode: 'creative',
-        workflowId: 'approval-disabled-provider-flow',
-      },
-    });
-    assert.equal(response.statusCode, 400, response.body);
-    assert.match(
-      response.json().error,
-      /调度器 LLM “scheduler”不存在或不可用/,
-    );
-    assert.equal(createCalls, 0);
-  } finally {
-    getDB()
-      .prepare('DELETE FROM workflows WHERE id = ?')
-      .run('approval-disabled-provider-flow');
-    providerRepo.delete('scheduler');
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 对合法审批 Provider 放行并传入 Orchestrator', async () => {
-  let createCalls = 0;
-  let receivedWorkflow: any;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      createCalls += 1;
-      receivedWorkflow = options.workflow;
-      return {
-        id: 'approval-project',
-        title: options.title,
-        boss: options.boss,
-        status: 'idea',
-        phase: 'approval',
-        metadata: {
-          workflowId: receivedWorkflow.id,
-          workflowName: receivedWorkflow.name,
-        },
-        createdAt: 1,
-        updatedAt: 1,
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const schedulerProvider = { id: 'scheduler', type: 'openai' };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: {
-      list: () => [{
-        id: 'scheduler',
-        type: 'openai',
-        model: 'approval-model',
-        source: 'test',
-        enabled: true,
-      }],
-      get: (id: string) => id === 'scheduler' ? schedulerProvider : undefined,
-    } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  new WorkflowRepo().upsert({
-    id: 'approval-supported-flow',
-    name: '可用审批流程',
-    graph: makeApprovalWorkflowGraph(),
-  } as any);
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '合法审批项目',
-        mode: 'creative',
-        workflowId: 'approval-supported-flow',
-      },
-    });
-    assert.equal(response.statusCode, 200, response.body);
-    assert.equal(createCalls, 1);
-    assert.equal(receivedWorkflow.id, 'approval-supported-flow');
-  } finally {
-    getDB()
-      .prepare('DELETE FROM workflows WHERE id = ?')
-      .run('approval-supported-flow');
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 放开合法循环和重复 stage，损坏 loop 仍返回 400', async () => {
-  let createCalls = 0;
-  const receivedWorkflowIds: string[] = [];
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      createCalls += 1;
-      receivedWorkflowIds.push((options.workflow as { id: string }).id);
-      return {
-        id: `created-${createCalls}`,
-        title: options.title,
-        boss: options.boss,
-        status: 'idea',
-        phase: 'idea',
-        metadata: {},
-        createdAt: 1,
-        updatedAt: 1,
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-  const cases = [
-    {
-      id: 'loop-project-flow',
-      name: '循环流程',
-      graph: makeLoopWorkflowGraph(),
-    },
-    {
-      id: 'duplicate-stage-project-flow',
-      name: '重复阶段流程',
-      graph: makeDuplicateStageWorkflowGraph(),
-    },
-  ];
-  const invalidId = 'invalid-loop-project-flow';
-
-  try {
-    for (const item of cases) {
-      new WorkflowRepo().upsert({
-        id: item.id,
-        name: item.name,
-        graph: item.graph,
-      } as any);
-      const response = await server.app.inject({
-        method: 'POST',
-        url: '/api/projects',
-        payload: {
-          title: `${item.name}项目`,
-          mode: 'creative',
-          workflowId: item.id,
-        },
-      });
-      assert.equal(response.statusCode, 200, item.name);
-    }
-    assert.equal(createCalls, 2);
-    assert.deepEqual(receivedWorkflowIds, cases.map((item) => item.id));
-
-    const invalidGraph = structuredClone(makeLoopWorkflowGraph());
-    const invalidLoop = invalidGraph.nodes.find((node) => node.type === 'loop');
-    assert.equal(invalidLoop?.type, 'loop');
-    if (invalidLoop?.type === 'loop') invalidLoop.maxIterations = 0;
-    new WorkflowRepo().upsert({
-      id: invalidId,
-      name: '损坏循环流程',
-      graph: makeLoopWorkflowGraph(),
-    } as any);
-    getDB().prepare('UPDATE workflows SET graph = ? WHERE id = ?').run(
-      JSON.stringify(invalidGraph),
-      invalidId,
-    );
-    const invalidResponse = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '损坏循环项目',
-        mode: 'creative',
-        workflowId: invalidId,
-      },
-    });
-    assert.equal(invalidResponse.statusCode, 400, invalidResponse.body);
-    assert.match(invalidResponse.json().error, /maxIterations.*1-100/);
-    assert.equal(createCalls, 2);
-  } finally {
-    for (const item of cases) {
-      getDB().prepare('DELETE FROM workflows WHERE id = ?').run(item.id);
-    }
-    getDB().prepare('DELETE FROM workflows WHERE id = ?').run(invalidId);
-    await server.app.close();
-  }
-});
-
-test('真实 HTTP/Repo/Orchestrator 保存条件 graph，并为项目保留独立 snapshot/runtime', async () => {
-  const context = await makeIntegrationServer();
-  const workflowId = 'integration-condition-flow';
-  const graph = makeComplexWorkflowGraph();
-  let projectId: string | undefined;
-
-  try {
-    const saved = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id: workflowId,
-        name: '接口条件流程',
-        graph,
-      },
-    });
-    assert.equal(saved.statusCode, 200, saved.body);
-
-    const created = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '接口条件项目',
-        mode: 'creative',
-        workflowId,
-      },
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    projectId = created.json().id;
-    const createdMetadata = created.json().metadata;
-    assert.deepEqual(createdMetadata.workflowSnapshot, graph);
-    assert.equal(createdMetadata.workflowRuntime.currentNodeId, 'condition');
-    assert.deepEqual(createdMetadata.workflowRuntime.loopCounts, {});
-    assert.deepEqual(createdMetadata.workflowRuntime.schedulerDecisions, []);
-
-    const changedGraph = structuredClone(graph);
-    const conditionNode = changedGraph.nodes.find((node) => node.id === 'condition');
-    assert.ok(conditionNode);
-    conditionNode.name = '保存后修改的条件节点';
-    const updated = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id: workflowId,
-        name: '接口条件流程',
-        graph: changedGraph,
-      },
-    });
-    assert.equal(updated.statusCode, 200, updated.body);
-
-    const detail = await context.server.app.inject({
-      method: 'GET',
-      url: `/api/projects/${projectId}`,
-    });
-    assert.equal(detail.statusCode, 200, detail.body);
-    assert.deepEqual(detail.json().project.metadata.workflowSnapshot, graph);
-    assert.notDeepEqual(
-      detail.json().project.metadata.workflowSnapshot,
-      updated.json().workflow.graph,
-    );
-  } finally {
-    if (projectId) context.orchestrator.deleteProject(projectId);
-    getDB().prepare('DELETE FROM workflows WHERE id = ?').run(workflowId);
-    await context.server.app.close();
-    rmSync(context.companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('真实 HTTP/Repo/Orchestrator 按 approved/rejected 推进审批 graph', async () => {
-  for (const decision of ['approved', 'rejected'] as const) {
-    const context = await makeIntegrationServer([
-      JSON.stringify({ decision, reason: `${decision} 接口理由` }),
-    ]);
-    const workflowId = `integration-approval-${decision}`;
-    let projectId: string | undefined;
-
-    try {
-      const saved = await context.server.app.inject({
-        method: 'POST',
-        url: '/api/workflows',
-        payload: {
-          id: workflowId,
-          name: `${decision} 审批接口流程`,
-          graph: makeApprovalWorkflowGraph(),
-        },
-      });
-      assert.equal(saved.statusCode, 200, saved.body);
-
-      const created = await context.server.app.inject({
-        method: 'POST',
-        url: '/api/projects',
-        payload: {
-          title: `${decision} 审批接口项目`,
-          mode: 'creative',
-          workflowId,
-        },
-      });
-      assert.equal(created.statusCode, 200, created.body);
-      projectId = created.json().id;
-
-      const ticked = await context.server.app.inject({
-        method: 'POST',
-        url: `/api/projects/${projectId}/tick`,
-      });
-      assert.equal(ticked.statusCode, 200, ticked.body);
-      assert.equal(ticked.json().status, 'done');
-
-      const detail = await context.server.app.inject({
-        method: 'GET',
-        url: `/api/projects/${projectId}`,
-      });
-      assert.equal(detail.statusCode, 200, detail.body);
-      const runtime = detail.json().project.metadata.workflowRuntime as WorkflowRuntimeState;
-      const approvalRun = runtime.nodeRuns.find((run) => run.nodeId === 'approval');
-      assert.equal(runtime.schedulerDecisions[0]?.decision, decision);
-      assert.equal(runtime.schedulerDecisions[0]?.runId, approvalRun?.runId);
-      assert.equal(
-        runtime.nodeRuns.some((run) => run.nodeId === `stage-${decision}`),
-        true,
-      );
-      assert.deepEqual(
-        detail.json().tasks.map((task: any) => task.phase),
-        [decision],
-      );
-      assert.equal(context.schedulerProvider?.calls, 1);
-    } finally {
-      if (projectId) context.orchestrator.deleteProject(projectId);
-      getDB().prepare('DELETE FROM workflows WHERE id = ?').run(workflowId);
-      await context.server.app.close();
-      rmSync(context.companyRoot, { recursive: true, force: true });
-    }
-  }
-});
-
-test('真实 HTTP/Repo/Orchestrator 循环返回后保留 iteration 0/1 的不同任务', async () => {
-  const context = await makeIntegrationServer();
-  const workflowId = 'integration-loop-flow';
-  let projectId: string | undefined;
-  const taskRepo = new TaskRepo();
-  context.orchestrator.executeTask = async (task) => {
-    taskRepo.updateStatus(task.id, 'running');
-  };
-
-  try {
-    const saved = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id: workflowId,
-        name: '接口循环流程',
-        graph: makeLoopWorkflowGraph(),
-      },
-    });
-    assert.equal(saved.statusCode, 200, saved.body);
-    const created = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '接口循环项目',
-        mode: 'creative',
-        workflowId,
-      },
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    projectId = created.json().id;
-
-    const first = taskRepo.listByProject(projectId)[0];
-    assert.ok(first);
-    assert.equal(first.workflowIteration, 0);
-    taskRepo.recordResult(first.id, {
-      outputFiles: [],
-      outputSummary: '继续循环',
-      inputTokens: 0,
-      outputTokens: 0,
-      durationMs: 0,
-    });
-
-    const ticked = await context.server.app.inject({
-      method: 'POST',
-      url: `/api/projects/${projectId}/tick`,
-    });
-    assert.equal(ticked.statusCode, 200, ticked.body);
-    const detail = await context.server.app.inject({
-      method: 'GET',
-      url: `/api/projects/${projectId}`,
-    });
-    const tasks = detail.json().tasks;
-    assert.deepEqual(
-      tasks.map((task: any) => task.workflowIteration),
-      [0, 1],
-    );
-    assert.notEqual(tasks[0]?.id, tasks[1]?.id);
-    assert.equal(tasks[0]?.workflowNodeId, 'stage-retry');
-    assert.equal(tasks[1]?.workflowNodeId, 'stage-retry');
-  } finally {
-    if (projectId) context.orchestrator.deleteProject(projectId);
-    getDB().prepare('DELETE FROM workflows WHERE id = ?').run(workflowId);
-    await context.server.app.close();
-    rmSync(context.companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('真实 HTTP/Repo/Orchestrator 在 loop 达到上限后返回 failed 和中文 runtime error', async () => {
-  const context = await makeIntegrationServer();
-  const workflowId = 'integration-loop-limit-flow';
-  const graph = makeLoopWorkflowGraph();
-  const loopNode = graph.nodes.find((node) => node.type === 'loop');
-  assert.equal(loopNode?.type, 'loop');
-  if (loopNode?.type !== 'loop') assert.fail('测试流程缺少 loop');
-  loopNode.maxIterations = 1;
-  let projectId: string | undefined;
-  const taskRepo = new TaskRepo();
-  context.orchestrator.executeTask = async (task) => {
-    taskRepo.updateStatus(task.id, 'running');
-  };
-
-  try {
-    const saved = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/workflows',
-      payload: {
-        id: workflowId,
-        name: '接口循环上限流程',
-        graph,
-      },
-    });
-    assert.equal(saved.statusCode, 200, saved.body);
-    const created = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '接口循环上限项目',
-        mode: 'creative',
-        workflowId,
-      },
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    projectId = created.json().id;
-
-    const first = taskRepo.listByProject(projectId)[0]!;
-    taskRepo.recordResult(first.id, {
-      outputFiles: [],
-      outputSummary: '继续',
-      inputTokens: 0,
-      outputTokens: 0,
-      durationMs: 0,
-    });
-    await context.server.app.inject({
-      method: 'POST',
-      url: `/api/projects/${projectId}/tick`,
-    });
-    const second = taskRepo
-      .listByProject(projectId)
-      .find((task) => task.workflowIteration === 1);
-    assert.ok(second);
-    taskRepo.recordResult(second.id, {
-      outputFiles: [],
-      outputSummary: '仍未完成',
-      inputTokens: 0,
-      outputTokens: 0,
-      durationMs: 0,
-    });
-
-    const failed = await context.server.app.inject({
-      method: 'POST',
-      url: `/api/projects/${projectId}/tick`,
-    });
-    assert.equal(failed.statusCode, 200, failed.body);
-    assert.equal(failed.json().status, 'failed');
-    assert.match(
-      failed.json().metadata.workflowRuntime.error,
-      /最大循环次数/,
-    );
-  } finally {
-    if (projectId) context.orchestrator.deleteProject(projectId);
-    getDB().prepare('DELETE FROM workflows WHERE id = ?').run(workflowId);
-    await context.server.app.close();
-    rmSync(context.companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('旧 stages/templates 经 GET 转换后可通过真实 Orchestrator 创建项目', async () => {
-  const context = await makeIntegrationServer();
-  const workflowId = 'integration-legacy-flow';
-  let projectId: string | undefined;
-  const stages = ['prd'];
-  const templates = {
-    prd: [{
-      phase: 'prd',
-      department: 'product',
-      assigneeHint: 'product-head',
-      title: '旧流程需求',
-      promptTemplate: '编写 {{title}}',
-      dependsOn: [],
-    }],
-  };
-  getDB().prepare(
-    `INSERT INTO workflows (
-      id, name, description, stages, templates, graph, created_at, updated_at
-    ) VALUES (?, ?, NULL, ?, ?, NULL, 1, 2)`,
-  ).run(
-    workflowId,
-    '旧接口流程',
-    JSON.stringify(stages),
-    JSON.stringify(templates),
-  );
-
-  try {
-    const listed = await context.server.app.inject({
-      method: 'GET',
-      url: '/api/workflows',
-    });
-    assert.equal(listed.statusCode, 200, listed.body);
-    const workflow = listed
-      .json()
-      .workflows
-      .find((item: any) => item.id === workflowId);
-    assert.deepEqual(workflow.graph, linearWorkflowToGraph(stages, templates));
-    assert.equal(workflow.legacyCompatible, true);
-
-    const created = await context.server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '旧接口流程项目',
-        mode: 'creative',
-        workflowId,
-      },
-    });
-    assert.equal(created.statusCode, 200, created.body);
-    projectId = created.json().id;
-    assert.deepEqual(
-      created.json().metadata.workflowSnapshot,
-      linearWorkflowToGraph(stages, templates),
-    );
-    assert.equal(new TaskRepo().listByProject(projectId).length, 1);
-  } finally {
-    if (projectId) context.orchestrator.deleteProject(projectId);
-    getDB().prepare('DELETE FROM workflows WHERE id = ?').run(workflowId);
-    await context.server.app.close();
-    rmSync(context.companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('项目接口对 hostile 或不存在 ID 返回中文 404 而不是 500', async () => {
-  const context = await makeIntegrationServer();
-  try {
-    for (const id of ['__proto__', 'constructor', 'missing/project']) {
-      for (const request of [
-        { method: 'GET', suffix: '' },
-        { method: 'POST', suffix: '/tick' },
-        { method: 'POST', suffix: '/say', payload: { content: '继续' } },
-        {
-          method: 'POST',
-          suffix: '/run-to-completion',
-          payload: { maxTicks: 1 },
-        },
-      ]) {
-        const response = await context.server.app.inject({
-          method: request.method,
-          url: `/api/projects/${encodeURIComponent(id)}${request.suffix}`,
-          payload: request.payload,
-        });
-        assert.equal(
-          response.statusCode,
-          404,
-          `${request.method} ${id}${request.suffix}`,
-        );
-        assert.deepEqual(
-          response.json(),
-          { error: '项目不存在' },
-          `${request.method} ${id}${request.suffix}`,
-        );
-      }
-    }
-  } finally {
-    await context.server.app.close();
-    rmSync(context.companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('POST /api/projects 明确拒绝 initialTasks 替换新图模板', async () => {
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('initialTasks 不应进入 Orchestrator');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '替换模板项目',
-        mode: 'creative',
-        initialTasks: [{
-          phase: 'prd',
-          dept: 'product',
-          title: '外部任务',
-          prompt: '跳过 snapshot',
-          assignee: 'a-product-head',
-        }],
-      },
-    });
-
-    assert.equal(response.statusCode, 400);
-    assert.deepEqual(response.json(), {
-      error: '新图项目不支持 initialTasks，请使用流程 snapshot 中的 stage 模板',
-    });
-    assert.equal(createCalls, 0);
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 拒绝没有 agent 的 SOLO 模式', async () => {
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('非法 SOLO 请求不应进入 createProject');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: 'SOLO 项目',
-        mode: 'solo',
-      },
-    });
-
-    assert.equal(response.statusCode, 400);
-    assert.deepEqual(response.json(), { error: 'SOLO 模式必须选择 Agent' });
-    assert.equal(createCalls, 0);
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects 拒绝非法 autoApprove 且不调用 createProject', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-project-invalid-'));
-  let createCalls = 0;
-  const orchestrator = {
-    async createProject() {
-      createCalls += 1;
-      throw new Error('非法请求不应进入 createProject');
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '非法授权模式',
-        autoApprove: 'maybe',
-      },
+      url: '/api/tools/tool-null-body',
+      payload: null,
     });
     assert.equal(response.statusCode, 400);
-    assert.deepEqual(response.json(), {
-      error: 'autoApprove 仅支持 always、never 或 prompt',
-    });
-    assert.equal(createCalls, 0);
+    assert.match(response.json().error, /请求体必须是对象/);
   } finally {
     await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
   }
 });
 
-test('POST /api/projects 保存附件并把 inputFiles 传给 Orchestrator', async () => {
-  const externalDir = mkdtempSync(join(tmpdir(), 'server-project-attachments-'));
-  const validatedDir = realpathSync(externalDir);
-  let receivedOptions: Record<string, unknown> | undefined;
-  const orchestrator = {
-    async createProject(options: Record<string, unknown>) {
-      receivedOptions = options;
-      return {
-        id: 'project-with-attachments',
-        title: options.title,
-        description: options.description,
-        boss: options.boss,
-        status: 'prd',
-        phase: 'prd',
-        createdAt: 1,
-        updatedAt: 1,
-        metadata: {
-          workflow: ['prd', 'design', 'dev', 'qa', 'delivery'],
-          projectDir: options.projectDir,
-        },
-      };
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: externalDir,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
+test('更新 Agent 拒绝 null 请求体，不进行空更新', async () => {
+  const { server } = await makeServer();
   try {
     const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/projects',
-      payload: {
-        title: '带附件项目',
-        projectDir: externalDir,
-        attachments: [
-          {
-            name: '需求.txt',
-            size: Buffer.byteLength('附件内容'),
-            contentBase64: Buffer.from('附件内容').toString('base64'),
-          },
-        ],
-      },
+      method: 'PUT',
+      url: '/api/agents/default-agent',
+      payload: null,
     });
-
-    assert.equal(response.statusCode, 200);
-    assert.equal(
-      readFileSync(join(validatedDir, '.agent-company', 'attachments', '需求.txt'), 'utf8'),
-      '附件内容',
-    );
-    assert.deepEqual(receivedOptions?.initialInputFiles, [
-      '.agent-company/attachments/需求.txt',
-    ]);
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /请求体必须是对象/);
   } finally {
     await server.app.close();
-    rmSync(externalDir, { recursive: true, force: true });
   }
 });
 
-  test('POST /api/projects 创建 SOLO 项目时把初始附件路径传给首轮 Agent', async () => {
-    const externalDir = mkdtempSync(join(tmpdir(), 'server-solo-initial-attachments-'));
-    const validatedDir = realpathSync(externalDir);
-    let project: any;
-    let userContent = '';
-    const orchestrator = {
-      async createProject(options: Record<string, unknown>) {
-        project = {
-          id: 'solo-initial-attachments-project',
-          title: options.title,
-          description: options.description,
-          boss: options.boss,
-          status: 'dev',
-          phase: 'dev',
-          createdAt: 1,
-          updatedAt: 1,
-          metadata: {
-            mode: 'solo',
-            soloAgentId: options.projectOwnerAgentId,
-            projectDir: options.projectDir,
-          },
-        };
-        return project;
-      },
-      getProject(id: string) {
-        return project && id === project.id ? project : null;
-      },
-      getEvents() {
-        return {};
-      },
-      bindEvents() {},
-    };
-    const server = await createServer({
-      orchestrator: orchestrator as any,
-      llmRegistry: {
-        list: () => [],
-        get: (id: string) => id === 'p1'
-          ? {
-              async chat(req: any) {
-                const lastUser = [...req.messages].reverse().find((m: any) => m.role === 'user');
-                userContent = lastUser?.content ?? '';
-                return {
-                  text: '已看到初始图片',
-                  toolCalls: [],
-                  stopReason: 'end_turn',
-                  usage: { inputTokens: 3, outputTokens: 4 },
-                };
-              },
-            }
-          : undefined,
-      } as any,
-      companyRoot: externalDir,
-      bossName: '球球',
-      providerRepo: {} as any,
-      configService: {
-        agents: () => [{
-          id: 'a-vision',
-          name: '视觉 Agent',
-          department: 'dev',
-          role: 'worker',
-          llm: 'p1',
-          systemPrompt: '你能处理图片',
-          tools: [],
-        }],
-        departments: () => [],
-      } as any,
-    }, { host: '127.0.0.1', port: 0 });
-
-    try {
-      const response = await server.app.inject({
-        method: 'POST',
-        url: '/api/projects',
-        payload: {
-          title: 'SOLO 初始图片',
-          projectDir: externalDir,
-          mode: 'solo',
-          agentId: 'a-vision',
-          initialMessage: '请先看这张图',
-          attachments: [
-            {
-              name: '初始截图.png',
-              size: Buffer.byteLength('initial-png'),
-              contentBase64: Buffer.from('initial-png').toString('base64'),
-            },
-          ],
-        },
-      });
-
-      assert.equal(response.statusCode, 200);
-      assert.equal(
-        readFileSync(join(validatedDir, '.agent-company', 'attachments', '初始截图.png'), 'utf8'),
-        'initial-png',
-      );
-      assert.match(userContent, /请先看这张图/);
-      assert.match(userContent, /# 输入文件/);
-      assert.match(userContent, /\.agent-company\/attachments\/初始截图\.png/);
-    } finally {
-      await server.app.close();
-      rmSync(externalDir, { recursive: true, force: true });
-    }
+test('创造模式项目将空 Agent 解析为首个可用 Agent 并保存独立快照', async () => {
+  const { server } = await makeServer();
+  const workflow = new WorkflowRepo().upsert({
+    id: 'implementation',
+    name: '实现流程',
+    graph: graph(),
   });
-
-test('DELETE /api/projects/:id 删除项目记录成功返回 ok', async () => {
-  let deletedId: string | undefined;
-  const orchestrator = {
-    deleteProject(id: string) {
-      deletedId = id;
-      return true;
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'DELETE',
-      url: '/api/projects/project-1',
-    });
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.json(), { ok: true });
-    assert.equal(deletedId, 'project-1');
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('DELETE /api/projects/:id 删除不存在项目返回 404', async () => {
-  const orchestrator = {
-    deleteProject() {
-      return false;
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'DELETE',
-      url: '/api/projects/missing-project',
-    });
-    assert.equal(response.statusCode, 404);
-    assert.deepEqual(response.json(), { error: '项目不存在' });
-  } finally {
-    await server.app.close();
-  }
-});
-
-test('POST /api/projects/:id/say 在 SOLO 项目中直接调用所选 agent 并写入回复消息', async () => {
-  const project = {
-    id: 'solo-say-project',
-    title: 'SOLO 对话',
-    description: '',
-    boss: '球球',
-    status: 'dev',
-    phase: 'dev',
-    createdAt: 1,
-    updatedAt: 1,
-    metadata: {
-      mode: 'solo',
-      soloAgentId: 'a-frontend',
-    },
-  };
-  let providerCalled = false;
-  const orchestrator = {
-    getProject(id: string) {
-      return id === project.id ? project : null;
-    },
-    listTasks() {
-      return [];
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: {
-      list: () => [],
-      get: (id: string) => id === 'p1'
-        ? {
-            async chat(req: any) {
-              providerCalled = true;
-              assert.equal(req.messages.some((m: any) => m.role === 'system'), true);
-              assert.equal(req.messages.some((m: any) => m.role === 'user' && m.content === '继续开发'), true);
-              return {
-                text: '已按 SOLO 模式继续开发',
-                toolCalls: [],
-                stopReason: 'end_turn',
-                usage: { inputTokens: 3, outputTokens: 4 },
-              };
-            },
-          }
-        : undefined,
-    } as any,
-    companyRoot: tmpdir(),
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [{
-        id: 'a-frontend',
-        name: '前端小李',
-        department: 'dev',
-        role: 'worker',
-        llm: 'p1',
-        systemPrompt: '你是 SOLO 开发 agent',
-        tools: [],
-      }],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
   try {
     const response = await server.app.inject({
       method: 'POST',
-      url: `/api/projects/${project.id}/say`,
+      url: '/api/projects',
+      payload: { title: '流程项目', workflowId: workflow.id, initialMessage: '实现一个页面' },
+    });
+    assert.equal(response.statusCode, 200);
+    const project = response.json();
+    assert.equal(project.metadata.workflowSnapshot.nodes.find((node: { id: string }) => node.id === 'stage').agentId, 'default-agent');
+    assert.equal(project.metadata.workflowId, workflow.id);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('创造模式在没有可用 Agent 时返回中文预检错误', async () => {
+  const { server } = await makeServer([]);
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '不可执行项目' },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /没有启用且 LLM 可用的默认 Agent/);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('SOLO 项目要求并保存显式 Agent', async () => {
+  const { server } = await makeServer();
+  try {
+    const missing = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '缺 Agent', mode: 'solo' },
+    });
+    assert.equal(missing.statusCode, 400);
+    assert.match(missing.json().error, /必须选择 Agent/);
+
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: 'SOLO 项目', mode: 'solo', agentId: 'default-agent' },
+    });
+    assert.equal(created.statusCode, 200);
+    assert.equal(created.json().metadata.soloAgentId, 'default-agent');
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('POST /api/projects 使用 managerAgentId 创建主理人项目', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const { server } = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start() {},
+      async onUserMessage() {},
+    },
+  );
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
       payload: {
-        content: '继续开发',
+        title: 'canonical 主理人项目',
+        initialMessage: '实现契约对齐',
+        mode: 'manager',
+        managerAgentId: manager.id,
       },
     });
 
-    assert.equal(response.statusCode, 200);
-    assert.equal(providerCalled, true);
-    assert.equal(response.json().content, '继续开发');
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().metadata.managerAgentId, manager.id);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('POST /api/projects 拒绝冲突的 managerAgentId 和 agentId', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const legacyManager = agent('legacy-manager');
+  legacyManager.role = 'head';
+  const started: string[] = [];
+  const { server } = await makeServer(
+    [manager, legacyManager, agent('worker')],
+    undefined,
+    {
+      async start(projectId) {
+        started.push(projectId);
+      },
+      async onUserMessage() {},
+    },
+  );
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '冲突主理人项目',
+        initialMessage: '不应创建',
+        mode: 'manager',
+        managerAgentId: manager.id,
+        agentId: legacyManager.id,
+      },
+    });
+
+    assert.equal(response.statusCode, 400, response.body);
+    assert.match(response.json().error, /managerAgentId.*agentId.*冲突/);
+    assert.equal(new ProjectRepo().list().length, 0);
+    assert.deepEqual(started, []);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('creative 和 SOLO 创建的未知基础设施错误保持 500 语义', async () => {
+  const { orchestrator, server } = await makeServer();
+  orchestrator.createProject = async () => {
+    throw new Error('数据库写入失败');
+  };
+  try {
+    for (const payload of [
+      { title: 'creative 基础设施失败', mode: 'creative' },
+      { title: 'SOLO 基础设施失败', mode: 'solo', agentId: 'default-agent' },
+    ]) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload,
+      });
+      assert.equal(response.statusCode, 500);
+      assert.match(response.json().error, /数据库写入失败/);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('POST /api/projects 创建主理人元数据并只启动一次主理人运行时', async () => {
+  const startedWith: string[] = [];
+  const messageCountsAtStart: number[] = [];
+  const notifiedWith: string[] = [];
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  const { companyRoot, server } = await makeServer(
+    [manager, worker],
+    undefined,
+    {
+      async start(projectId) {
+        startedWith.push(projectId);
+        messageCountsAtStart.push(
+          new MessageRepo().listByProject(projectId)
+            .filter(message => message.fromId === 'boss').length,
+        );
+      },
+      async onUserMessage(projectId) {
+        notifiedWith.push(projectId);
+      },
+    },
+  );
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '主理人项目',
+        initialMessage: '实现登录功能',
+        projectDir: companyRoot,
+        mode: 'manager',
+        agentId: manager.id,
+        thinking: false,
+        autoApprove: 'prompt',
+      },
+    });
+
+    assert.equal(response.statusCode, 200, response.body);
+    const project = response.json();
+    assert.equal(project.metadata.mode, 'manager');
+    assert.equal(project.metadata.managerAgentId, manager.id);
+    assert.deepEqual(project.metadata.managerRuntime, {
+      status: 'idle',
+      revision: 0,
+      pendingUserInput: false,
+    });
+    assert.equal(project.metadata.projectDir, realpathSync(companyRoot));
+    assert.equal(project.metadata.thinking, false);
+    assert.equal(project.metadata.autoApprove, 'prompt');
+    assert.equal('workflowSnapshot' in project.metadata, false);
+    assert.equal('workflowRuntime' in project.metadata, false);
+    assert.deepEqual(startedWith, [project.id]);
+    assert.deepEqual(messageCountsAtStart, [1]);
+    assert.deepEqual(notifiedWith, []);
 
     const detail = await server.app.inject({
       method: 'GET',
       url: `/api/projects/${project.id}`,
     });
     assert.equal(detail.statusCode, 200);
-    const messages = detail.json().messages as Array<{ fromId: string; content: string; type: string }>;
-    assert.equal(messages.some(m => m.fromId === 'boss' && m.content === '继续开发'), true);
-    assert.equal(messages.some(m => m.fromId === 'a-frontend' && m.content === '已按 SOLO 模式继续开发'), true);
+    assert.deepEqual(detail.json().tasks, []);
+    assert.equal(
+      detail.json().messages.filter(
+        (message: { fromId: string; content: string }) =>
+          message.fromId === 'boss' && message.content === '实现登录功能',
+      ).length,
+      1,
+    );
   } finally {
     await server.app.close();
   }
 });
 
-test('POST /api/projects/:id/say 保存图片附件并把路径传给 SOLO Agent', async () => {
-  const externalDir = mkdtempSync(join(tmpdir(), 'server-say-attachments-'));
-  const validatedDir = realpathSync(externalDir);
-  const project = {
-    id: 'solo-say-attachments-project',
-    title: 'SOLO 图片对话',
-    description: '',
+test('主理人创建拒绝缺失、非字符串或空白 initialMessage 且不持久化', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const started: string[] = [];
+  const { server } = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start(projectId) {
+        started.push(projectId);
+      },
+      async onUserMessage() {},
+    },
+  );
+  try {
+    const payloads: Array<Record<string, unknown>> = [
+      { title: '缺少目标', mode: 'manager', agentId: manager.id },
+      { title: '空目标', mode: 'manager', agentId: manager.id, initialMessage: '' },
+      { title: '空白目标', mode: 'manager', agentId: manager.id, initialMessage: '   ' },
+      { title: '非字符串目标', mode: 'manager', agentId: manager.id, initialMessage: null },
+    ];
+    for (const payload of payloads) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, /initialMessage/);
+    }
+    assert.equal(new ProjectRepo().list().length, 0);
+    assert.equal(
+      (getDB().prepare('SELECT COUNT(*) AS count FROM messages').get() as { count: number }).count,
+      0,
+    );
+    assert.deepEqual(started, []);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('主理人创建在持久化后不等待运行时完成', {
+  timeout: 2_000,
+}, async () => {
+  const createGate = deferred<void>();
+  const manager = agent('manager');
+  manager.role = 'head';
+  const { server } = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start() {
+        await createGate.promise;
+      },
+      async onUserMessage() {},
+    },
+  );
+  try {
+    const createPromise = server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '低延迟主理人项目',
+        initialMessage: '立即接收',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    const createOutcome = await Promise.race([
+      createPromise.then(() => 'accepted' as const),
+      new Promise<'blocked'>(resolve =>
+        setTimeout(() => resolve('blocked'), 50)
+      ),
+    ]);
+    createGate.resolve();
+    const created = await createPromise;
+    assert.equal(createOutcome, 'accepted');
+    assert.equal(created.statusCode, 200, created.body);
+  } finally {
+    createGate.resolve();
+    await server.app.close();
+  }
+});
+
+test('/say 等待 pendingUserInput 持久化但不等待主理人决策', {
+  timeout: 2_000,
+}, async () => {
+  const stateWriteGate = deferred<void>();
+  const decisionEntered = deferred<void>();
+  const decisionGate = deferred<{
+    summary: string;
+    actions: Array<{ type: 'complete'; content: string }>;
+  }>();
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  const projectRepo = new ProjectRepo();
+  const runtime = new ManagerRuntime({
+    projectRepo,
+    taskRepo: new TaskRepo(),
+    messageRepo: new MessageRepo(),
+    deliverableRepo: new DeliverableRepo(),
+    decisionRunner: {
+      async decide() {
+        decisionEntered.resolve();
+        return decisionGate.promise;
+      },
+    },
+    getAgents: () => [manager, worker],
+    executeTask: async () => {},
+    onRuntimeError: () => {},
+  });
+  const { orchestrator, server } = await makeServer(
+    [manager, worker],
+    undefined,
+    runtime,
+  );
+  const project = await orchestrator.createProject({
+    title: '持久化用户输入',
+    boss: '球球',
+    mode: 'manager',
+    projectOwnerAgentId: manager.id,
+  });
+  projectRepo.updateMetadata(project.id, {
+    ...project.metadata,
+    managerRuntime: {
+      ...project.metadata.managerRuntime,
+      status: 'waiting_user',
+    },
+  });
+  (runtime as unknown as {
+    projectLocks: Map<string, Promise<unknown>>;
+  }).projectLocks.set(project.id, stateWriteGate.promise);
+
+  try {
+    const sayPromise = server.app.inject({
+      method: 'POST',
+      url: `/api/projects/${project.id}/say`,
+      payload: { content: '恢复执行' },
+    });
+    const beforeStateWrite = await Promise.race([
+      sayPromise.then(() => 'accepted' as const),
+      new Promise<'waiting'>(resolve =>
+        setTimeout(() => resolve('waiting'), 30)
+      ),
+    ]);
+    assert.equal(beforeStateWrite, 'waiting');
+
+    stateWriteGate.resolve();
+    const said = await sayPromise;
+    assert.equal(said.statusCode, 200, said.body);
+    assert.equal(
+      projectRepo.get(project.id)?.metadata.managerRuntime.pendingUserInput,
+      true,
+    );
+    await decisionEntered.promise;
+    assert.equal(
+      projectRepo.get(project.id)?.metadata.managerRuntime.status,
+      'deciding',
+    );
+  } finally {
+    stateWriteGate.resolve();
+    decisionGate.resolve({
+      summary: '完成',
+      actions: [{ type: 'complete', content: '恢复完成' }],
+    });
+    await runtime.close();
+    await server.app.close();
+  }
+});
+
+test('主理人启动拒绝发生在持久化后仍返回成功且不重复项目或消息', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  let starts = 0;
+  const { server } = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start() {
+        starts += 1;
+        throw new Error('主理人后台启动失败');
+      },
+      async onUserMessage() {},
+    },
+  );
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '拒绝后仍接受',
+        initialMessage: '只持久化一次',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const projects = new ProjectRepo().list()
+      .filter(project => project.title === '拒绝后仍接受');
+    assert.equal(starts, 1);
+    assert.equal(projects.length, 1);
+    assert.equal(
+      new MessageRepo().listByProject(projects[0]!.id)
+        .filter(message =>
+          message.fromId === 'boss' && message.content === '只持久化一次'
+        ).length,
+      1,
+    );
+
+    const said = await server.app.inject({
+      method: 'POST',
+      url: `/api/projects/${projects[0]!.id}/say`,
+      payload: { content: '拒绝也只保存一次' },
+    });
+    assert.equal(said.statusCode, 200, said.body);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(
+      new MessageRepo().listByProject(projects[0]!.id)
+        .filter(message =>
+          message.fromId === 'boss' && message.content === '拒绝也只保存一次'
+        ).length,
+      1,
+    );
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('主理人项目拒绝缺失或禁用的主理人以及无可用执行 Agent', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  const { server } = await makeServer([manager, worker], undefined, {
+    async start() {},
+    async onUserMessage() {},
+  });
+  try {
+    const missing = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '缺主理人', initialMessage: '开始', mode: 'manager' },
+    });
+    assert.equal(missing.statusCode, 400);
+    assert.match(missing.json().error, /必须选择主理人/);
+
+    manager.enabled = false;
+    const disabled = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '禁用主理人',
+        initialMessage: '开始',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(disabled.statusCode, 400);
+    assert.match(disabled.json().error, /主理人.*不存在或未启用/);
+
+    manager.enabled = true;
+    worker.enabled = false;
+    const noWorkers = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '无执行 Agent',
+        initialMessage: '开始',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(noWorkers.statusCode, 400);
+    assert.match(noWorkers.json().error, /至少需要一个可用的执行 Agent/);
+
+    worker.enabled = true;
+    worker.llm = '';
+    worker.executor = 'cli';
+    worker.cliTool = 'missing-cli';
+    worker.cliModel = 'test-model';
+    const invalidWorker = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '执行器配置失效',
+        initialMessage: '开始',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(invalidWorker.statusCode, 400);
+    assert.match(
+      invalidWorker.json().error,
+      /至少需要一个可用的执行 Agent/,
+    );
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('主理人 CLI 命令不可执行时拒绝创建且不持久化项目', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  manager.llm = '';
+  manager.executor = 'cli';
+  manager.cliTool = 'missing-manager-command';
+  manager.cliModel = 'test-model';
+  const started: string[] = [];
+  const { server } = await makeServer([manager, agent('worker')], undefined, {
+    async start(projectId) {
+      started.push(projectId);
+    },
+    async onUserMessage() {},
+  });
+  new CustomToolRepo().upsert({
+    id: 'missing-manager-command',
+    name: 'missing-manager-command',
+    type: 'cli',
+    description: '命令不存在',
+    config: {
+      command: '/definitely/missing/manager-cli',
+      argsTemplate: '',
+      staticModels: ['test-model'],
+    },
+    enabled: true,
+  });
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '不可执行主理人',
+        initialMessage: '不能持久化',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /不存在或不可执行/);
+    assert.equal(
+      new ProjectRepo().list().some(project => project.title === '不可执行主理人'),
+      false,
+    );
+    assert.deepEqual(started, []);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('worker 选择的 CLI 模型不可用时拒绝创建且不持久化项目', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  worker.llm = '';
+  worker.executor = 'cli';
+  worker.cliTool = 'worker-model-check';
+  worker.cliModel = 'removed-model';
+  const started: string[] = [];
+  const { server } = await makeServer([manager, worker], undefined, {
+    async start(projectId) {
+      started.push(projectId);
+    },
+    async onUserMessage() {},
+  });
+  new CustomToolRepo().upsert({
+    id: 'worker-model-check',
+    name: 'worker-model-check',
+    type: 'cli',
+    description: '模型不可用',
+    config: {
+      command: '/bin/sh',
+      argsTemplate: '',
+      staticModels: ['available-model'],
+    },
+    enabled: true,
+  });
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '不可用 worker 模型',
+        initialMessage: '不能持久化',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /至少需要一个可用的执行 Agent/);
+    assert.equal(
+      new ProjectRepo().list().some(project => project.title === '不可用 worker 模型'),
+      false,
+    );
+    assert.deepEqual(started, []);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('POST /api/projects/:id/say 只通知一次主理人运行时', async () => {
+  const startedWith: string[] = [];
+  const notifiedWith: string[] = [];
+  const manager = agent('manager');
+  manager.role = 'head';
+  const context = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start(projectId) {
+        startedWith.push(projectId);
+      },
+      async onUserMessage(projectId) {
+        notifiedWith.push(projectId);
+      },
+    },
+  );
+  const { server } = context;
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '主理人继续沟通',
+        initialMessage: '先实现基础功能',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    const projectId = created.json().id;
+
+    const response = await server.app.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/say`,
+      payload: { content: '补充暗色模式' },
+    });
+
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(startedWith, [projectId]);
+    assert.deepEqual(notifiedWith, [projectId]);
+    const detail = await server.app.inject({
+      method: 'GET',
+      url: `/api/projects/${projectId}`,
+    });
+    assert.equal(
+      detail.json().messages.filter(
+        (message: { fromId: string; content: string }) =>
+          message.fromId === 'boss' && message.content === '补充暗色模式',
+      ).length,
+      1,
+    );
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('主理人公开消息通过现有 WebSocket message 事件广播且不泄露私有上下文', async () => {
+  let orchestrator: Orchestrator;
+  const manager = agent('manager');
+  manager.role = 'head';
+  const context = await makeServer(
+    [manager, agent('worker')],
+    undefined,
+    {
+      async start(projectId) {
+        const message = new MessageRepo().create({
+          id: `manager-public-${projectId}`,
+          projectId,
+          channel: 'general',
+          fromId: manager.id,
+          fromName: manager.name,
+          fromRole: 'head',
+          content: '已拆解并开始执行。',
+          type: 'agent',
+          mentions: [],
+        });
+        orchestrator.getEvents().onMessage?.(message);
+      },
+      async onUserMessage() {},
+    },
+  );
+  orchestrator = context.orchestrator;
+  const { server } = context;
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+  try {
+    await waitForSocketOpen(socket);
+    const eventPromise = waitForSocketEvent(
+      socket,
+      event => event.type === 'message'
+        && (event.message as { fromId?: unknown } | undefined)?.fromId === manager.id,
+    );
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: 'WebSocket 主理人项目',
+        initialMessage: '实现公开进度',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(created.statusCode, 200, created.body);
+
+    const event = await eventPromise;
+    assert.equal(event.projectId, created.json().id);
+    assert.equal(event.channel, 'general');
+    assert.equal(
+      (event.message as { content: string }).content,
+      '已拆解并开始执行。',
+    );
+    assert.equal('prompt' in event, false);
+    assert.equal('context' in event, false);
+    assert.equal('workerOutput' in event, false);
+  } finally {
+    socket.close();
+    await server.app.close();
+  }
+});
+
+test('真实主理人 worker 执行只在存储保留原文，项目 API 不返回私有字段或 worker 消息', async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  const context = await makeServer(
+    [manager, worker],
+    undefined,
+    {
+      async start() {},
+      async onUserMessage() {},
+    },
+  );
+  const { companyRoot, orchestrator, registry, server } = context;
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '主理人私有执行',
+        initialMessage: '执行敏感任务',
+        mode: 'manager',
+        agentId: manager.id,
+      },
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    const projectId = created.json().id as string;
+    const taskRepo = new TaskRepo();
+    const makeWorkerTask = (id: string, prompt: string) => taskRepo.create({
+      id,
+      projectId,
+      phase: 'dev',
+      workflowIteration: 0,
+      department: worker.department,
+      assignee: worker.id,
+      title: `任务 ${id}`,
+      prompt,
+      status: 'pending',
+      inputFiles: [],
+      outputFiles: [],
+      dependsOn: [],
+      attempts: 0,
+      maxAttempts: 1,
+      cost: { inputTokens: 0, outputTokens: 0, durationMs: 0 },
+    });
+
+    const completed = makeWorkerTask(
+      'manager-api-private-success',
+      '不能出现在项目详情的任务提示',
+    );
+    await orchestrator.executeTask(completed);
+    assert.equal(
+      taskRepo.get(completed.id)?.outputSummary,
+      '任务完成',
+      '真实 AgentRuntime 仍应持久化 worker 结果',
+    );
+
+    worker.llm = 'missing-private-provider';
+    const failed = makeWorkerTask(
+      'manager-api-private-failure',
+      '不能出现在项目详情的失败提示',
+    );
+    await orchestrator.executeTask(failed);
+    assert.match(
+      taskRepo.get(failed.id)?.error ?? '',
+      /不可用的 LLM/,
+      '真实 AgentRuntime 仍应持久化 worker 错误',
+    );
+
+    worker.llm = 'test-llm';
+    const historical = makeWorkerTask(
+      'manager-api-historical-worker-message',
+      '历史 worker 消息也不能公开',
+    );
+    await new AgentRuntime(registry, companyRoot).runTask(
+      historical,
+      worker,
+      companyRoot,
+    );
+    assert.ok(
+      new MessageRepo().listByProject(projectId)
+        .some(message => message.taskId === historical.id),
+      '测试前置条件：数据库中应存在历史 worker 消息',
+    );
+
+    const detailResponse = await server.app.inject({
+      method: 'GET',
+      url: `/api/projects/${projectId}`,
+    });
+    assert.equal(detailResponse.statusCode, 200, detailResponse.body);
+    const detail = detailResponse.json();
+    assert.equal(detail.tasks.length, 3);
+    for (const task of detail.tasks) {
+      assert.equal('prompt' in task, false);
+      assert.equal('outputSummary' in task, false);
+      assert.equal('error' in task, false);
+      assert.equal('inputFiles' in task, false);
+      assert.equal('outputFiles' in task, false);
+    }
+    assert.deepEqual(
+      detail.messages.map((message: { fromId: string }) => message.fromId),
+      ['boss'],
+    );
+
+    const messagesResponse = await server.app.inject({
+      method: 'GET',
+      url: `/api/projects/${projectId}/messages`,
+    });
+    assert.equal(messagesResponse.statusCode, 200, messagesResponse.body);
+    assert.deepEqual(
+      messagesResponse.json().map((message: { fromId: string }) => message.fromId),
+      ['boss'],
+    );
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('项目行缺失时消息接口返回 404 且 WebSocket 丢弃未分类消息和任务', async () => {
+  const { orchestrator, server } = await makeServer();
+  const projectRepo = new ProjectRepo();
+  const taskRepo = new TaskRepo();
+  const messageRepo = new MessageRepo();
+  const project = projectRepo.create({
+    id: 'deleted-manager-project',
+    title: '待删除主理人项目',
     boss: '球球',
     status: 'dev',
     phase: 'dev',
-    createdAt: 1,
-    updatedAt: 1,
     metadata: {
-      mode: 'solo',
-      soloAgentId: 'a-vision-cli',
-      projectDir: externalDir,
+      mode: 'manager',
+      managerAgentId: 'manager',
     },
-  };
-  let userContent = '';
-  const orchestrator = {
-    getProject(id: string) {
-      return id === project.id ? project : null;
-    },
-    listTasks() {
-      return [];
-    },
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: {
-      list: () => [],
-      get: (id: string) => id === 'p1'
-        ? {
-            async chat(req: any) {
-              const lastUser = [...req.messages].reverse().find((m: any) => m.role === 'user');
-              userContent = lastUser?.content ?? '';
-              return {
-                text: '已看到图片',
-                toolCalls: [],
-                stopReason: 'end_turn',
-                usage: { inputTokens: 3, outputTokens: 4 },
-              };
-            },
-          }
-        : undefined,
-    } as any,
-    companyRoot: externalDir,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [{
-        id: 'a-vision-cli',
-        name: '视觉 CLI',
-        department: 'dev',
-        role: 'worker',
-        llm: 'p1',
-        systemPrompt: '你能处理图片',
-        tools: [],
-      }],
-      departments: () => [],
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
+  });
+  const task = taskRepo.create({
+    id: 'deleted-manager-task',
+    projectId: project.id,
+    phase: 'dev',
+    workflowIteration: 0,
+    department: '研发',
+    assignee: 'worker',
+    title: '删除竞态任务',
+    prompt: '删除后不能广播的 prompt',
+    status: 'pending',
+    inputFiles: [],
+    outputFiles: [],
+    dependsOn: [],
+    attempts: 0,
+    maxAttempts: 1,
+    cost: { inputTokens: 0, outputTokens: 0, durationMs: 0 },
+  });
+  const message = messageRepo.create({
+    id: 'deleted-manager-message',
+    projectId: project.id,
+    channel: 'general',
+    fromId: 'worker',
+    fromName: '执行 Agent',
+    fromRole: 'worker',
+    content: '删除后不能广播的 worker 原文',
+    type: 'agent',
+    mentions: [],
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+  const received: Array<Record<string, unknown>> = [];
+  socket.on('message', data => {
+    try {
+      const event = JSON.parse(data.toString()) as unknown;
+      if (typeof event === 'object' && event !== null && !Array.isArray(event)) {
+        received.push(event as Record<string, unknown>);
+      }
+    } catch {}
+  });
   try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: `/api/projects/${project.id}/say`,
-      payload: {
-        content: '看看这张图',
-        attachments: [
-          {
-            name: '截图.png',
-            size: Buffer.byteLength('png-bytes'),
-            contentBase64: Buffer.from('png-bytes').toString('base64'),
-          },
-        ],
-      },
-    });
+    await waitForSocketOpen(socket);
+    const db = getDB();
+    db.pragma('foreign_keys = OFF');
+    db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
+    db.pragma('foreign_keys = ON');
 
-    assert.equal(response.statusCode, 200);
+    const response = await server.app.inject({
+      method: 'GET',
+      url: `/api/projects/${project.id}/messages`,
+    });
+    assert.equal(response.statusCode, 404);
+
+    orchestrator.getEvents().onTaskUpdate?.(task);
+    orchestrator.getEvents().onMessage?.(message);
+    await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(
-      readFileSync(join(validatedDir, '.agent-company', 'attachments', '截图.png'), 'utf8'),
-      'png-bytes',
+      received.some(event =>
+        (event.type === 'task_update'
+          && (event.task as { id?: unknown } | undefined)?.id === task.id)
+        || (event.type === 'message'
+          && (event.message as { id?: unknown } | undefined)?.id === message.id)
+      ),
+      false,
     );
-    assert.match(userContent, /看看这张图/);
-    assert.match(userContent, /# 输入文件/);
-    assert.match(userContent, /\.agent-company\/attachments\/截图\.png/);
   } finally {
+    socket.close();
     await server.app.close();
-    rmSync(externalDir, { recursive: true, force: true });
   }
 });
 
-  test('POST /api/projects/:id/say 运行 SOLO CLI Agent 时使用项目目录作为 cwd', async () => {
-    const projectDir = realpathSync(mkdtempSync(join(tmpdir(), 'server-solo-cli-cwd-project-')));
-    const companyRoot = mkdtempSync(join(tmpdir(), 'server-solo-cli-cwd-company-'));
-    const project = {
-      id: 'solo-cli-cwd-project',
-      title: 'SOLO CLI cwd',
-      description: '',
-      boss: '球球',
-      status: 'dev',
-      phase: 'dev',
-      createdAt: 1,
-      updatedAt: 1,
-      metadata: {
-        mode: 'solo',
-        soloAgentId: 'a-cli-cwd',
-        projectDir,
-      },
-    };
-    const now = Date.now();
-    new CustomToolRepo().upsert({
-      id: 'pwd-cli',
-      name: 'pwd-cli',
-      type: 'cli',
-      description: 'pwd cli',
-      config: {
-        command: '/bin/sh',
-        argsTemplate: '-c pwd',
-        modelsCommand: '-c "printf test-model"',
-        modelsParser: { type: 'lines' },
-        timeoutMs: 10_000,
-      },
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-    const orchestrator = {
-      getProject(id: string) {
-        return id === project.id ? project : null;
-      },
-      listTasks() {
-        return [];
-      },
-      getEvents() {
-        return {};
-      },
-      bindEvents() {},
-    };
-    const server = await createServer({
-      orchestrator: orchestrator as any,
-      llmRegistry: { list: () => [], get: () => undefined } as any,
-      companyRoot,
-      bossName: '球球',
-      providerRepo: {} as any,
-      configService: {
-        agents: () => [{
-          id: 'a-cli-cwd',
-          name: 'CLI cwd Agent',
-          department: 'dev',
-          role: 'worker',
-          llm: '',
-          systemPrompt: '',
-          tools: [],
-          executor: 'cli',
-          cliTool: 'pwd-cli',
-          cliModel: 'test-model',
-        }],
-        departments: () => [],
-      } as any,
-    }, { host: '127.0.0.1', port: 0 });
-
-    try {
-      const response = await server.app.inject({
-        method: 'POST',
-        url: `/api/projects/${project.id}/say`,
-        payload: {
-          content: '检查工作目录',
-        },
-      });
-
-      assert.equal(response.statusCode, 200, response.body);
-      const detail = await server.app.inject({
-        method: 'GET',
-        url: `/api/projects/${project.id}`,
-      });
-      assert.equal(detail.statusCode, 200);
-      const messages = detail.json().messages as Array<{ fromId: string; content: string }>;
-      const reply = messages.find(m => m.fromId === 'a-cli-cwd');
-      assert.equal(reply?.content.trim(), projectDir);
-    } finally {
-      await server.app.close();
-      rmSync(projectDir, { recursive: true, force: true });
-      rmSync(companyRoot, { recursive: true, force: true });
-    }
+test('DELETE 主理人项目等待真实 worker 排空后才级联删除', {
+  timeout: 5_000,
+}, async () => {
+  const manager = agent('manager');
+  manager.role = 'head';
+  const worker = agent('worker');
+  const workerEntered = deferred<void>();
+  const releaseWorker = deferred<void>();
+  const runtimeErrors: unknown[] = [];
+  const companyRoot = mkdtempSync(join(tmpdir(), 'manager-delete-api-'));
+  roots.push(companyRoot);
+  const registry = fakeRegistry();
+  (registry as any).providers.set('test-llm', {
+    id: 'test-llm',
+    type: 'openai',
+    async chat() {
+      workerEntered.resolve();
+      await releaseWorker.promise;
+      return {
+        text: '删除前完成',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    },
+    async *stream() {},
   });
-
-  test('POST /api/projects/:id/say 压缩 CLI 失败输出但保留退出码和尾部原因', async () => {
-    const projectDir = realpathSync(mkdtempSync(join(tmpdir(), 'server-solo-cli-error-project-')));
-    const companyRoot = mkdtempSync(join(tmpdir(), 'server-solo-cli-error-company-'));
-    const project = {
-      id: 'solo-cli-error-project',
-      title: 'SOLO CLI error',
-      description: '',
-      boss: '球球',
-      status: 'dev',
-      phase: 'dev',
-      createdAt: 1,
-      updatedAt: 1,
-      metadata: {
-        mode: 'solo',
-        soloAgentId: 'a-cli-error',
-        projectDir,
+  const config: CompanyConfig = {
+    name: '删除测试公司',
+    boss: '球球',
+    departments: [{ id: '研发', name: '研发', head: manager.id }],
+    agents: [manager, worker],
+    llm_providers: [],
+  };
+  let orchestrator: Orchestrator;
+  let decisions = 0;
+  const managerRuntime = new ManagerRuntime({
+    projectRepo: new ProjectRepo(),
+    taskRepo: new TaskRepo(),
+    messageRepo: new MessageRepo(),
+    deliverableRepo: new DeliverableRepo(),
+    decisionRunner: {
+      async decide() {
+        decisions += 1;
+        return decisions === 1
+          ? {
+              summary: '开始执行',
+              actions: [{
+                type: 'dispatch',
+                clientTaskId: 'delete-worker',
+                title: '删除期间运行',
+                assignee: worker.id,
+                prompt: '完成后才能删除',
+                dependsOn: [],
+              }],
+            }
+          : {
+              summary: '完成',
+              actions: [{ type: 'complete', content: '已完成' }],
+            };
       },
-    };
-    const now = Date.now();
-    new CustomToolRepo().upsert({
-      id: 'noisy-error-cli',
-      name: 'noisy-error-cli',
-      type: 'cli',
-      description: 'noisy error cli',
-      config: {
-        command: '/bin/sh',
-        argsTemplate: '-c "i=0; while [ $i -lt 100 ]; do echo noisy-line-$i 1>&2; i=$((i+1)); done; echo actual-cause 1>&2; exit 7"',
-        modelsCommand: '-c "printf test-model"',
-        modelsParser: { type: 'lines' },
-        timeoutMs: 10_000,
-      },
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-    const server = await createServer({
-      orchestrator: {
-        getProject(id: string) {
-          return id === project.id ? project : null;
-        },
-        listTasks() {
-          return [];
-        },
-        getEvents() {
-          return {};
-        },
-        bindEvents() {},
-      } as any,
-      llmRegistry: { list: () => [], get: () => undefined } as any,
-      companyRoot,
-      bossName: '球球',
-      providerRepo: {} as any,
-      configService: {
-        agents: () => [{
-          id: 'a-cli-error',
-          name: 'CLI error Agent',
-          department: 'dev',
-          role: 'worker',
-          llm: '',
-          systemPrompt: '',
-          tools: [],
-          executor: 'cli',
-          cliTool: 'noisy-error-cli',
-          cliModel: 'test-model',
-        }],
-        departments: () => [],
-      } as any,
-    }, { host: '127.0.0.1', port: 0 });
-
-    try {
-      const response = await server.app.inject({
-        method: 'POST',
-        url: `/api/projects/${project.id}/say`,
-        payload: {
-          content: '触发 CLI 失败',
-        },
-      });
-
-      assert.equal(response.statusCode, 400);
-      const error = response.json().error as string;
-      assert.ok(error.length <= 800, `前端错误过长: ${error.length}`);
-      assert.match(error, /exit 7/);
-      assert.match(error, /actual-cause/);
-      assert.doesNotMatch(error, /noisy-line-0/);
-      assert.match(error, /完整输出已记录到 Server 日志/);
-    } finally {
-      await server.app.close();
-      rmSync(projectDir, { recursive: true, force: true });
-      rmSync(companyRoot, { recursive: true, force: true });
-    }
+    },
+    getAgents: () => config.agents,
+    executeTask: task => orchestrator.executeTask(task).then(() => undefined),
+    onRuntimeError: (_projectId, _taskId, error) => runtimeErrors.push(error),
   });
-
-test('createServer 未显式传 host 时只监听 loopback', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-default-host-'));
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-    updateConfig() {},
-  };
+  orchestrator = new Orchestrator(
+    registry,
+    config,
+    companyRoot,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    managerRuntime,
+  );
   const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
+    orchestrator,
+    llmRegistry: registry,
     companyRoot,
     bossName: '球球',
     providerRepo: {} as any,
     configService: {
-      agents: () => [],
-      departments: () => [],
-    } as any,
-  }, { port: 0 });
-
-  try {
-    const address = server.app.server.address();
-    assert.ok(address && typeof address !== 'string');
-    assert.equal(address.address, '127.0.0.1');
-  } finally {
-    await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('POST /api/departments 允许只用名称和英文名称创建部门', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-department-create-'));
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-    updateConfig() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-      merged: () => ({ name: 'Agent Company', boss: '球球', departments: [], agents: [], llmProviders: [] }),
+      agents: () => config.agents,
+      departments: () => config.departments,
+      merged: () => config,
     } as any,
   }, { host: '127.0.0.1', port: 0 });
 
   try {
-    const response = await server.app.inject({
+    const created = await server.app.inject({
       method: 'POST',
-      url: '/api/departments',
+      url: '/api/projects',
       payload: {
-        name: '开发部',
-        englishName: 'dev',
-        description: '负责软件开发。',
+        title: '运行中删除',
+        initialMessage: '开始',
+        mode: 'manager',
+        agentId: manager.id,
       },
     });
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.json(), {
-      id: 'dev',
-      name: '开发部',
-      description: '负责软件开发。',
-      head: '',
+    assert.equal(created.statusCode, 200, created.body);
+    const projectId = created.json().id as string;
+    await workerEntered.promise;
+
+    const deleting = server.app.inject({
+      method: 'DELETE',
+      url: `/api/projects/${projectId}`,
     });
+    const beforeRelease = await Promise.race([
+      deleting.then(() => 'deleted' as const),
+      new Promise<'waiting'>(resolve =>
+        setTimeout(() => resolve('waiting'), 20)
+      ),
+    ]);
+    releaseWorker.resolve();
+    const deleted = await deleting;
+
+    assert.equal(beforeRelease, 'waiting');
+    assert.equal(deleted.statusCode, 200, deleted.body);
+    assert.equal(new ProjectRepo().get(projectId), null);
+    assert.deepEqual(new TaskRepo().listByProject(projectId), []);
+    assert.deepEqual(runtimeErrors, []);
   } finally {
+    releaseWorker.resolve();
+    await managerRuntime.close();
     await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
   }
 });
 
-test('POST /api/departments 隐藏字段缺省时保留旧 head 和 teams', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-department-update-'));
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-    updateConfig() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [],
-      merged: () => ({ name: 'Agent Company', boss: '球球', departments: [], agents: [], llmProviders: [] }),
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
+test('创建主理人项目时自动绑定 Git projectDir 并进入受管 worker 执行', {
+  timeout: 20_000,
+}, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'manager-auto-bind-data-'));
+  const companyRoot = mkdtempSync(join(tmpdir(), 'manager-auto-bind-company-'));
+  const projectDir = mkdtempSync(join(tmpdir(), 'manager-auto-bind-project-'));
+  roots.push(dataDir, companyRoot, projectDir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  writeFileSync(join(projectDir, 'README.md'), '# 自动绑定测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: projectDir });
 
-  try {
-    const create = await server.app.inject({
-      method: 'POST',
-      url: '/api/departments',
-      payload: {
-        id: 'dev',
-        name: '旧开发部',
-        head: 'dev-head',
-        teams: ['copy'],
-      },
-    });
-    assert.equal(create.statusCode, 200);
-
-    const update = await server.app.inject({
-      method: 'POST',
-      url: '/api/departments',
-      payload: {
-        id: 'dev',
-        name: '开发部',
-        description: '负责软件开发。',
-      },
-    });
-    assert.equal(update.statusCode, 200);
-    assert.deepEqual(update.json(), {
-      id: 'dev',
-      name: '开发部',
-      description: '负责软件开发。',
-      head: 'dev-head',
-      teams: ['copy'],
-    });
-  } finally {
-    await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('POST /api/agents 允许用显示名和英文名称创建且不需要 team', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-agent-create-'));
-  const orchestrator = {
-    getEvents() {
-      return {};
-    },
-    bindEvents() {},
-    updateConfig() {},
-  };
-  const server = await createServer({
-    orchestrator: orchestrator as any,
-    llmRegistry: {
-      list: () => [{ id: 'openai', model: 'gpt-4o' }],
-      get: (id: string) => id === 'openai' ? {} : undefined,
-    } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [],
-      departments: () => [{ id: 'dev', name: '开发部', head: '' }],
-      merged: () => ({ name: 'Agent Company', boss: '球球', departments: [], agents: [], llmProviders: [] }),
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
-
-  try {
-    const response = await server.app.inject({
-      method: 'POST',
-      url: '/api/agents',
-      payload: {
-        name: '前端工程师',
-        englishName: 'frontend-dev',
-        department: 'dev',
-        role: 'worker',
-        llm: 'openai',
-        systemPrompt: '负责前端。',
-        tools: ['read'],
-        skills: [],
-        executor: 'llm',
-      },
-    });
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.json(), {
-      id: 'frontend-dev',
-      name: '前端工程师',
-      department: 'dev',
-      role: 'worker',
-      llm: 'openai',
-      systemPrompt: '负责前端。',
-      tools: ['read'],
-      skills: [],
-      executor: 'llm',
-      enabled: true,
-    });
-  } finally {
-    await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
-  }
-});
-
-test('旧 POST /api/agents/:id/chat 兼容多轮 CLI 历史且不创建项目工作目录', async () => {
-  const companyRoot = mkdtempSync(join(tmpdir(), 'server-cli-chat-cwd-'));
-  const now = Date.now();
-  new CustomToolRepo().upsert({
-    id: 'chat-cwd-cli',
-    name: 'chat-cwd-cli',
+  closeDB();
+  getDB(join(dataDir, 'company.db'));
+  new DepartmentRepo().upsert({
+    id: 'dev',
+    name: '研发',
+    head: 'manager',
+  });
+  const dispatched = join(dataDir, 'manager-dispatched');
+  const managerScript = join(companyRoot, 'manager-auto-bind-decision.sh');
+  const workerScript = join(companyRoot, 'manager-auto-bind-worker.sh');
+  writeFileSync(
+    managerScript,
+    `#!/bin/sh
+if [ -f '${dispatched}' ]; then
+  printf '%s\n' '{"summary":"自动绑定完成","actions":[{"type":"complete","content":"自动绑定完成"}]}'
+else
+  touch '${dispatched}'
+  printf '%s\n' '{"summary":"派发自动绑定 worker","actions":[{"type":"dispatch","clientTaskId":"auto-bind-worker","title":"自动绑定任务","assignee":"worker","prompt":"写入自动绑定产物","dependsOn":[]}]}'
+fi
+`,
+  );
+  writeFileSync(
+    workerScript,
+    `#!/bin/sh
+printf '%s\n' 'worker 已在受管工作区完成' > auto-bind-worker-output.txt
+printf '%s\n' 'worker 已在受管工作区完成'
+`,
+  );
+  chmodSync(managerScript, 0o755);
+  chmodSync(workerScript, 0o755);
+  const toolRepo = new CustomToolRepo();
+  toolRepo.upsert({
+    id: 'manager-auto-bind-cli',
+    name: 'manager-auto-bind-cli',
     type: 'cli',
-    description: 'chat cwd cli',
+    description: '自动绑定主理人',
     config: {
-      command: '/bin/echo',
-      argsTemplate: '{prompt:q}',
-      modelsCommand: 'model-a',
-      modelsParser: { type: 'lines' },
-      timeoutMs: 10_000,
+      command: managerScript,
+      argsTemplate: '',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
     },
     enabled: true,
-    createdAt: now,
-    updatedAt: now,
   });
-  const agent = {
-    id: 'cli-chat-agent',
-    name: 'CLI 对话 Agent',
+  toolRepo.upsert({
+    id: 'worker-auto-bind-cli',
+    name: 'worker-auto-bind-cli',
+    type: 'cli',
+    description: '自动绑定 worker',
+    config: {
+      command: workerScript,
+      argsTemplate: '',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  const agentRepo = new AgentRepo();
+  agentRepo.upsert({
+    id: 'manager',
+    name: '主理人',
+    department: 'dev',
+    role: 'head',
+    llm: '',
+    systemPrompt: '负责自动绑定测试',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-auto-bind-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  agentRepo.upsert({
+    id: 'worker',
+    name: '执行 Agent',
+    department: 'dev',
+    role: 'worker',
+    llm: '',
+    systemPrompt: '负责执行',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'worker-auto-bind-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  closeDB();
+
+  const running = await startAgentCompanyServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    const created = await fetch(`${running.origin}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '自动绑定主理人项目',
+        initialMessage: '执行自动绑定任务',
+        projectDir,
+        mode: 'manager',
+        agentId: 'manager',
+      }),
+    });
+    const project = await created.json() as { id: string; error?: string };
+    assert.equal(created.status, 200, project.error);
+
+    await waitFor(
+      () => new ProjectRepo().get(project.id)?.status === 'done',
+      '自动绑定主理人项目未完成',
+      10_000,
+    );
+
+    const repository = await fetch(
+      `${running.origin}/api/projects/${project.id}/repository`,
+    );
+    assert.equal(repository.status, 200);
+    const repositoryBody = await repository.json() as {
+      repository: { repositoryRoot: string } | null;
+    };
+    assert.equal(repositoryBody.repository?.repositoryRoot, realpathSync(projectDir));
+
+    const executions = await fetch(
+      `${running.origin}/api/projects/${project.id}/executions`,
+    );
+    assert.equal(executions.status, 200);
+    const executionBody = await executions.json() as {
+      executions: Array<{ status: string; reviewStatus: string }>;
+    };
+    assert.equal(executionBody.executions.length, 1);
+    assert.equal(executionBody.executions[0]?.status, 'completed');
+    assert.equal(executionBody.executions[0]?.reviewStatus, 'pending');
+    assert.equal(existsSync(join(projectDir, 'auto-bind-worker-output.txt')), false);
+  } finally {
+    await running.close();
+  }
+});
+
+test('启动恢复后在绑定仓库执行真实主理人 CLI worker 并保留 execution review', {
+  timeout: 20_000,
+}, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'manager-recovery-data-'));
+  const companyRoot = mkdtempSync(join(tmpdir(), 'manager-recovery-company-'));
+  const projectDir = mkdtempSync(join(tmpdir(), 'manager-recovery-project-'));
+  roots.push(dataDir, companyRoot, projectDir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  writeFileSync(join(projectDir, 'README.md'), '# 主理人恢复测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: projectDir });
+  closeDB();
+  getDB(join(dataDir, 'company.db'));
+  new DepartmentRepo().upsert({
+    id: 'dev',
+    name: '研发',
+    head: 'manager',
+  });
+  const managerMarker = join(dataDir, 'manager-dispatched');
+  const managerScript = join(companyRoot, 'manager-decision.sh');
+  const workerScript = join(companyRoot, 'manager-worker.sh');
+  writeFileSync(
+    managerScript,
+    `#!/bin/sh
+if [ -f '${managerMarker}' ]; then
+  printf '%s\n' '{"summary":"恢复完成","actions":[{"type":"complete","content":"恢复完成"}]}'
+else
+  touch '${managerMarker}'
+  printf '%s\n' '{"summary":"派发 worker","actions":[{"type":"dispatch","clientTaskId":"bound-worker","title":"绑定仓库任务","assignee":"worker","prompt":"写入恢复产物","dependsOn":[]}]}'
+fi
+`,
+  );
+  writeFileSync(
+    workerScript,
+    `#!/bin/sh
+printf '%s\n' 'worker 已完成' > manager-worker-output.txt
+printf '%s\n' 'worker 已完成'
+`,
+  );
+  chmodSync(managerScript, 0o755);
+  chmodSync(workerScript, 0o755);
+  const toolRepo = new CustomToolRepo();
+  toolRepo.upsert({
+    id: 'manager-test-cli',
+    name: 'manager-test-cli',
+    type: 'cli',
+    description: '主理人恢复测试',
+    config: {
+      command: managerScript,
+      argsTemplate: '',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  toolRepo.upsert({
+    id: 'manager-worker-cli',
+    name: 'manager-worker-cli',
+    type: 'cli',
+    description: '绑定仓库 worker 测试',
+    config: {
+      command: workerScript,
+      argsTemplate: '',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  const agentRepo = new AgentRepo();
+  agentRepo.upsert({
+    id: 'manager',
+    name: '主理人',
+    department: 'dev',
+    role: 'head',
+    llm: '',
+    systemPrompt: '负责恢复',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-test-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  agentRepo.upsert({
+    id: 'worker',
+    name: '执行 Agent',
+    department: 'dev',
+    role: 'worker',
+    llm: '',
+    systemPrompt: '负责执行',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-worker-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  new ProjectRepo().create({
+    id: 'recover-manager-project',
+    title: '恢复主理人项目',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {
+      mode: 'manager',
+      managerAgentId: 'manager',
+      managerRuntime: {
+        status: 'deciding',
+        revision: 0,
+        pendingUserInput: false,
+      },
+      projectDir: realpathSync(projectDir),
+      thinking: false,
+      autoApprove: 'always',
+    },
+  });
+  closeDB();
+
+  const running = await startAgentCompanyServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    await waitFor(
+      () => new ProjectRepo().get('recover-manager-project')?.status === 'done',
+      '恢复后的主理人项目未完成',
+      10_000,
+    );
+    const detail = await fetch(
+      `${running.origin}/api/projects/recover-manager-project`,
+    );
+    assert.equal(detail.status, 200);
+    const body = await detail.json() as {
+      project: {
+        status: string;
+        metadata: {
+          managerRuntime: { status: string };
+          projectDir?: string;
+          thinking?: boolean;
+          autoApprove?: string;
+        };
+      };
+      tasks: Array<{
+        status: string;
+        workflowNodeId?: string;
+        outputSummary?: string;
+      }>;
+      messages: Array<{ fromId: string; content: string }>;
+    };
+    assert.equal(body.project.status, 'done');
+    assert.equal(body.project.metadata.managerRuntime.status, 'completed');
+    assert.equal(body.project.metadata.projectDir, realpathSync(projectDir));
+    assert.equal(body.project.metadata.thinking, false);
+    assert.equal(body.project.metadata.autoApprove, 'always');
+    assert.equal(body.tasks.length, 1);
+    assert.equal(body.tasks[0]?.status, 'done');
+    assert.equal(body.tasks[0]?.workflowNodeId, undefined);
+    assert.equal(body.tasks[0]?.outputSummary, undefined);
+    assert.match(
+      new TaskRepo().listByProject('recover-manager-project')[0]
+        ?.outputSummary ?? '',
+      /Artifact/,
+    );
+    assert.equal(
+      body.messages.filter(message =>
+        message.fromId === 'manager' && message.content === '恢复完成'
+      ).length,
+      1,
+    );
+
+    const executions = await fetch(
+      `${running.origin}/api/projects/recover-manager-project/executions`,
+    );
+    assert.equal(executions.status, 200);
+    const executionBody = await executions.json() as {
+      executions: Array<{
+        id: string;
+        status: string;
+        reviewStatus: string;
+        workflowNodeId?: string;
+      }>;
+    };
+    assert.equal(executionBody.executions.length, 1);
+    assert.equal(executionBody.executions[0]?.status, 'completed');
+    assert.equal(executionBody.executions[0]?.reviewStatus, 'pending');
+    assert.equal(executionBody.executions[0]?.workflowNodeId, undefined);
+  } finally {
+    await running.close();
+  }
+});
+
+test('主理人受管 CLI 的 WebSocket 仅广播生命周期元数据且 review 保留完整内容', {
+  timeout: 20_000,
+}, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'manager-realtime-data-'));
+  const companyRoot = mkdtempSync(join(tmpdir(), 'manager-realtime-company-'));
+  const projectDir = mkdtempSync(join(tmpdir(), 'manager-realtime-project-'));
+  roots.push(dataDir, companyRoot, projectDir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  writeFileSync(join(projectDir, 'README.md'), '# 主理人实时事件测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: projectDir });
+
+  closeDB();
+  getDB(join(dataDir, 'company.db'));
+  new DepartmentRepo().upsert({
+    id: 'dev',
+    name: '研发',
+    head: 'manager',
+  });
+  const managerWaiting = join(dataDir, 'manager-waiting');
+  const releaseManager = join(dataDir, 'release-manager');
+  const managerDispatched = join(dataDir, 'manager-dispatched');
+  const managerScript = join(companyRoot, 'manager-realtime-decision.sh');
+  const workerScript = join(companyRoot, 'manager-realtime-worker.sh');
+  writeFileSync(
+    managerScript,
+    `#!/bin/sh
+if [ -f '${managerDispatched}' ]; then
+  printf '%s\n' '{"summary":"实时测试完成","actions":[{"type":"complete","content":"实时测试完成"}]}'
+else
+  touch '${managerWaiting}'
+  while [ ! -f '${releaseManager}' ]; do sleep 0.02; done
+  touch '${managerDispatched}'
+  printf '%s\n' '{"summary":"派发私有任务","actions":[{"type":"dispatch","clientTaskId":"private-worker","title":"私有任务","assignee":"worker","prompt":"绝密 worker prompt","dependsOn":[]}]}'
+fi
+`,
+  );
+  writeFileSync(
+    workerScript,
+    `#!/bin/sh
+printf '%s\n' 'worker 私有原始输出'
+printf '%s\n' '受管执行完成' > managed-output.txt
+`,
+  );
+  chmodSync(managerScript, 0o755);
+  chmodSync(workerScript, 0o755);
+  const toolRepo = new CustomToolRepo();
+  toolRepo.upsert({
+    id: 'manager-realtime-cli',
+    name: 'manager-realtime-cli',
+    type: 'cli',
+    description: '主理人实时测试',
+    config: {
+      command: managerScript,
+      argsTemplate: '',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  toolRepo.upsert({
+    id: 'manager-realtime-worker-cli',
+    name: 'manager-realtime-worker-cli',
+    type: 'cli',
+    description: '主理人受管 worker 实时测试',
+    config: {
+      command: workerScript,
+      argsTemplate: '--prompt {prompt:q}',
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  new AgentRepo().upsert({
+    id: 'manager',
+    name: '主理人',
+    department: 'dev',
+    role: 'head',
+    llm: '',
+    systemPrompt: '负责调度',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-realtime-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  new AgentRepo().upsert({
+    id: 'worker',
+    name: '执行 Agent',
+    department: 'dev',
+    role: 'worker',
+    llm: '',
+    systemPrompt: '负责执行',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-realtime-worker-cli',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  closeDB();
+
+  const running = await startAgentCompanyServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${running.port}/ws`);
+  const socketEvents: Array<Record<string, unknown>> = [];
+  socket.on('message', data => {
+    try {
+      const event = JSON.parse(data.toString()) as unknown;
+      if (typeof event === 'object' && event !== null && !Array.isArray(event)) {
+        socketEvents.push(event as Record<string, unknown>);
+      }
+    } catch {}
+  });
+  try {
+    await waitForSocketOpen(socket);
+    const created = await fetch(`${running.origin}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '主理人实时事件项目',
+        initialMessage: '执行一个私有任务',
+        projectDir,
+        mode: 'manager',
+        agentId: 'manager',
+      }),
+    });
+    const project = await created.json() as { id: string; error?: string };
+    assert.equal(created.status, 200, project.error);
+    await waitFor(
+      () => existsSync(managerWaiting),
+      '主理人决策未进入等待状态',
+      5_000,
+    );
+
+    const bound = await fetch(`${running.origin}/api/projects/${project.id}/repository`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: projectDir }),
+    });
+    assert.equal(bound.status, 200, await bound.text());
+    writeFileSync(releaseManager, 'go\n');
+
+    await waitFor(
+      () => new ProjectRepo().get(project.id)?.status === 'done',
+      '主理人实时事件项目未完成',
+      10_000,
+    );
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const realtimeEvents = socketEvents.filter(event =>
+      event.type === 'execution_updated'
+      || event.type === 'execution_event'
+      || event.type === 'approval_requested'
+    );
+    assert.ok(realtimeEvents.length > 0, '应收到真实受管 CLI execution 事件');
+    for (const event of realtimeEvents) {
+      if (event.type === 'execution_event') {
+        assert.deepEqual(
+          (event.event as { payload?: unknown }).payload,
+          {},
+          '主理人 execution_event 只能包含生命周期元数据',
+        );
+      }
+      if (event.type === 'approval_requested') {
+        assert.deepEqual(
+          (event.approval as { operation?: unknown }).operation,
+          {},
+          '主理人 approval 不能广播操作参数',
+        );
+      }
+    }
+    const realtimeJson = JSON.stringify(realtimeEvents);
+    assert.doesNotMatch(realtimeJson, /绝密 worker prompt|worker 私有原始输出/);
+    assert.doesNotMatch(realtimeJson, /"args"|"stdout"|"stderr"|"error"/);
+
+    const executions = await fetch(
+      `${running.origin}/api/projects/${project.id}/executions`,
+    );
+    assert.equal(executions.status, 200);
+    const executionBody = await executions.json() as {
+      executions: Array<{ id: string }>;
+    };
+    assert.equal(executionBody.executions.length, 1);
+    const review = await fetch(
+      `${running.origin}/api/executions/${executionBody.executions[0]!.id}/events?limit=200`,
+    );
+    assert.equal(review.status, 200);
+    const reviewJson = JSON.stringify(await review.json());
+    assert.match(reviewJson, /绝密 worker prompt/);
+    assert.match(reviewJson, /worker 私有原始输出/);
+  } finally {
+    socket.close();
+    await running.close();
+  }
+});
+
+test('Server close 等待主理人 worker 排空后才关闭数据库', {
+  timeout: 5_000,
+}, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'manager-close-data-'));
+  const companyRoot = mkdtempSync(join(tmpdir(), 'manager-close-company-'));
+  const projectDir = mkdtempSync(join(tmpdir(), 'manager-close-project-'));
+  roots.push(dataDir, companyRoot, projectDir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  writeFileSync(join(projectDir, 'README.md'), '# 主理人关服测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: projectDir });
+  closeDB();
+  getDB(join(dataDir, 'company.db'));
+  new DepartmentRepo().upsert({
+    id: 'dev',
+    name: '研发',
+    head: 'manager',
+  });
+  const toolRepo = new CustomToolRepo();
+  toolRepo.upsert({
+    id: 'manager-close-decision',
+    name: 'manager-close-decision',
+    type: 'cli',
+    description: '关服测试主理人',
+    config: {
+      command: '/bin/echo',
+      argsTemplate:
+        `'{"summary":"开始","actions":[{"type":"dispatch","clientTaskId":"close-worker","title":"关服排空","assignee":"worker","prompt":"等待释放","dependsOn":[]}]}'`,
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  toolRepo.upsert({
+    id: 'manager-close-worker',
+    name: 'manager-close-worker',
+    type: 'cli',
+    description: '关服测试 worker',
+    config: {
+      command: '/bin/sh',
+      argsTemplate:
+        `-c 'touch "${join(dataDir, 'worker-started')}"; while [ ! -f "${join(dataDir, 'worker-release')}" ]; do sleep 0.01; done; touch "${join(dataDir, 'worker-finished')}"; printf worker-finished'`,
+      staticModels: ['test-model'],
+      timeoutMs: 5_000,
+    },
+    enabled: true,
+  });
+  const agentRepo = new AgentRepo();
+  agentRepo.upsert({
+    id: 'manager',
+    name: '主理人',
+    department: 'dev',
+    role: 'head',
+    llm: '',
+    systemPrompt: '',
+    tools: [],
+    executor: 'cli',
+    cliTool: 'manager-close-decision',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  agentRepo.upsert({
+    id: 'worker',
+    name: '执行 Agent',
     department: 'dev',
     role: 'worker',
     llm: '',
     systemPrompt: '',
     tools: [],
     executor: 'cli',
-    cliTool: 'chat-cwd-cli',
-    cliModel: 'model-a',
-  };
-  const server = await createServer({
-    orchestrator: { getEvents: () => ({}), bindEvents: () => {}, updateConfig() {} } as any,
-    llmRegistry: { list: () => [], get: () => undefined } as any,
-    companyRoot,
-    bossName: '球球',
-    providerRepo: {} as any,
-    configService: {
-      agents: () => [agent],
-      departments: () => [{ id: 'dev', name: '开发部', head: '' }],
-      merged: () => ({ name: 'Agent Company', boss: '球球', departments: [], agents: [agent], llmProviders: [] }),
-    } as any,
-  }, { host: '127.0.0.1', port: 0 });
+    cliTool: 'manager-close-worker',
+    cliModel: 'test-model',
+    enabled: true,
+  });
+  new ProjectRepo().create({
+    id: 'close-manager-project',
+    title: '关服排空',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {
+      mode: 'manager',
+      managerAgentId: 'manager',
+      managerRuntime: {
+        status: 'idle',
+        revision: 0,
+        pendingUserInput: false,
+      },
+      projectDir,
+    },
+  });
+  closeDB();
 
+  const running = await startAgentCompanyServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  const releasePath = join(projectDir, 'worker-release');
+  const externalReleasePath = join(dataDir, 'worker-release');
+  try {
+    await waitFor(
+      () => existsSync(join(dataDir, 'worker-started')),
+      'worker 未开始执行',
+      2_000,
+    );
+    const closing = running.close();
+    const beforeRelease = await Promise.race([
+      closing.then(() => 'closed' as const),
+      new Promise<'waiting'>(resolve =>
+        setTimeout(() => resolve('waiting'), 30)
+      ),
+    ]);
+    writeFileSync(externalReleasePath, 'release');
+    await closing;
+    await waitFor(
+      () => existsSync(join(dataDir, 'worker-finished')),
+      'worker 未在关服前排空',
+      2_000,
+    );
+
+    assert.equal(beforeRelease, 'waiting');
+  } finally {
+    writeFileSync(releasePath, 'release');
+    writeFileSync(externalReleasePath, 'release');
+    await running.close();
+  }
+});
+
+test('创建项目拒绝非字符串标题而不返回 500', async () => {
+  const { server } = await makeServer();
   try {
     const response = await server.app.inject({
       method: 'POST',
-      url: '/api/agents/cli-chat-agent/chat',
-      payload: {
-        messages: [
-          { role: 'user', content: '上一条问题' },
-          { role: 'assistant', content: '上一条回答' },
-          { role: 'user', content: '当前问题' },
-        ],
-      },
+      url: '/api/projects',
+      payload: { title: { text: 'bad' }, mode: 'solo', agentId: 'default-agent' },
     });
-    assert.equal(response.statusCode, 200);
-    const body = response.json();
-    assert.equal(body.success, true, JSON.stringify(body));
-    assert.equal(body.executor, 'cli');
-    assert.equal(body.text.trim(), [
-      '[user] 上一条问题',
-      '[assistant] 上一条回答',
-      '[user] 当前问题',
-    ].join('\n'));
-    assert.equal(existsSync(join(companyRoot, 'projects')), false, '组织架构对话不应创建项目目录');
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /title/);
   } finally {
     await server.app.close();
-    rmSync(companyRoot, { recursive: true, force: true });
+  }
+});
+
+test('Agent 对话拒绝非法消息角色和内容', async () => {
+  const { server } = await makeServer();
+  try {
+    for (const messages of [
+      [null],
+      [{ role: 'system', content: '越权指令' }],
+      [{ role: 'user', content: { text: '非文本' } }],
+    ]) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: '/api/agents/default-agent/chat',
+        payload: { messages },
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, /messages/);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('Agent 测试拒绝非字符串 prompt 和 systemPrompt', async () => {
+  const { server } = await makeServer();
+  try {
+    for (const [payload, field] of [
+      [{ prompt: { text: 'bad' } }, 'prompt'],
+      [{ prompt: 'hello', systemPrompt: { text: 'bad' } }, 'systemPrompt'],
+    ]) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: '/api/agents/default-agent/test',
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, new RegExp(field));
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('部门保存拒绝包含非字符串成员的 teams', async () => {
+  const { server } = await makeServer();
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/departments',
+      payload: {
+        id: 'invalid-team-members',
+        name: '无效团队',
+        teams: ['valid', { id: 'invalid' }],
+      },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /teams/);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('部门保存拒绝非字符串负责人', async () => {
+  const { server } = await makeServer();
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/departments',
+      payload: {
+        id: 'invalid-head',
+        name: '无效负责人',
+        head: { id: 'bad' },
+      },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /head/);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('Agent 保存拒绝包含非字符串成员的 tools 和 skills', async () => {
+  const { server } = await makeServer();
+  try {
+    for (const payload of [
+      { tools: ['read', { name: 'bad' }] },
+      { skills: ['planning', { name: 'bad' }] },
+    ]) {
+      const response = await server.app.inject({
+        method: 'PUT',
+        url: '/api/agents/default-agent',
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, /(tools|skills)/);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('Agent 保存拒绝非字符串文本字段', async () => {
+  const { server } = await makeServer();
+  try {
+    for (const payload of [
+      { name: { text: 'bad' } },
+      { systemPrompt: { text: 'bad' } },
+    ]) {
+      const response = await server.app.inject({
+        method: 'PUT',
+        url: '/api/agents/default-agent',
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('项目发言拒绝非数组附件而不返回 500', async () => {
+  const { server } = await makeServer();
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '附件校验项目', mode: 'solo', agentId: 'default-agent' },
+    });
+    assert.equal(created.statusCode, 200);
+
+    const response = await server.app.inject({
+      method: 'POST',
+      url: `/api/projects/${created.json().id}/say`,
+      payload: { content: '请查看附件', attachments: { name: 'not-an-array' } },
+    });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /attachments 必须是数组/);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('项目发言拒绝非字符串内容和频道而不返回 500', async () => {
+  const { server } = await makeServer();
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '消息字段校验项目', mode: 'solo', agentId: 'default-agent' },
+    });
+    assert.equal(created.statusCode, 200);
+    const projectId = created.json().id;
+
+    for (const payload of [
+      { content: { text: 'bad' } },
+      { content: '正常文本', channel: { name: 'bad' } },
+    ]) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: `/api/projects/${projectId}/say`,
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('项目发言把图片附件作为 vision block 传给 SOLO LLM', async () => {
+  const requests: any[][] = [];
+  const { server } = await makeServer([agent()], requests);
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '图片理解项目', mode: 'solo', agentId: 'default-agent' },
+    });
+    assert.equal(created.statusCode, 200);
+
+    const imageData = Buffer.from('fake png bytes').toString('base64');
+    const response = await server.app.inject({
+      method: 'POST',
+      url: `/api/projects/${created.json().id}/say`,
+      payload: {
+        content: '请描述这张图',
+        attachments: [{
+          name: 'screen.png',
+          size: Buffer.from(imageData, 'base64').length,
+          mimeType: 'image/png',
+          contentBase64: imageData,
+        }],
+      },
+    });
+
+    assert.equal(response.statusCode, 200);
+    const latestRequest = requests.at(-1);
+    assert.ok(latestRequest, '应触发 SOLO LLM 回复');
+    const latestUser = [...latestRequest].reverse().find((message) => message.role === 'user');
+    assert.ok(latestUser, 'LLM 请求应包含用户消息');
+    assert.ok(Array.isArray(latestUser.content), '用户消息应使用多模态 content blocks');
+    assert.deepEqual(latestUser.content.at(-1), {
+      type: 'image',
+      data: imageData,
+      mimeType: 'image/png',
+    });
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('完整推进项目拒绝非对象和超范围 maxTicks', async () => {
+  const { server } = await makeServer();
+  try {
+    const created = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { title: '推进校验项目', mode: 'solo', agentId: 'default-agent' },
+    });
+    assert.equal(created.statusCode, 200);
+
+    for (const payload of [null, { maxTicks: 0 }, { maxTicks: 101 }, { maxTicks: Number.NaN }]) {
+      const response = await server.app.inject({
+        method: 'POST',
+        url: `/api/projects/${created.json().id}/run-to-completion`,
+        payload,
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, /maxTicks|请求体/);
+    }
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('项目消息列表拒绝非法或超范围 limit', async () => {
+  const { server } = await makeServer();
+  try {
+    for (const limit of ['abc', '0', '-1', '1.5', '501']) {
+      const response = await server.app.inject({
+        method: 'GET',
+        url: `/api/projects/missing-project/messages?limit=${limit}`,
+      });
+      assert.equal(response.statusCode, 400);
+      assert.match(response.json().error, /limit/);
+    }
+  } finally {
+    await server.app.close();
   }
 });

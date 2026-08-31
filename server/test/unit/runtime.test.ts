@@ -97,6 +97,12 @@ function makeTask(over: Partial<Task> = {}): Task {
   };
 }
 
+function persistTask(over: Partial<Task> = {}): Task {
+  const task = makeTask(over);
+  new TaskRepo().create(task);
+  return task;
+}
+
 class FakeProvider {
   responses: ChatResponse[];
   chatCalls: LLMMessage[][] = [];
@@ -127,7 +133,7 @@ test('subscribe 后 emit 触发 handler + unsubscribe 返函数', async () => {
   assert.ok(count > 0, '应触发至少 1 次(emit done)');
   const before = count;
   unsub();
-  await rt.runTask(makeTask({ id: 't2' }), makeAgent(), projectDir);
+  await rt.runTask(persistTask({ id: 't2' }), makeAgent(), projectDir);
   assert.equal(count, before, 'unsub 后不应增加');
 });
 
@@ -280,6 +286,33 @@ test('runTask:executor=cli 调 runCliAgent', async () => {
   assert.ok(result.outputSummary.includes('写个 hello world'));
 });
 
+test('runTask:主理人 CLI 未绑定仓库时失败且不回落旧直跑', async () => {
+  const db = new Database(path);
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run('manager-cli', 'manager-cli', 'cli', 'manager cli', JSON.stringify({
+    command: '/bin/sh',
+    argsTemplate: '-c "printf touched > manager-unbound-ran.txt"',
+    staticModels: ['test-model'],
+  }), 1, Date.now(), Date.now());
+  const reg = new FakeRegistry();
+  const rt = new AgentRuntime(reg as any);
+
+  const result = await rt.runTask(
+    makeTask(),
+    makeAgent({ executor: 'cli', cliTool: 'manager-cli', cliModel: 'test-model' }),
+    projectDir,
+    'general',
+    { managerTask: true },
+  );
+
+  assert.equal(result.success, false);
+  assert.match(result.error ?? '', /主理人 CLI 任务必须先绑定 Git 仓库/);
+  assert.equal(existsSync(join(projectDir, 'manager-unbound-ran.txt')), false);
+  assert.match(new TaskRepo().get('t1')?.error ?? '', /主理人 CLI 任务必须先绑定 Git 仓库/);
+});
+
 test('runTask:executor=cli 但 cliTool 不存在 → 失败 + 清晰错', async () => {
   const reg = new FakeRegistry();
   const rt = new AgentRuntime(reg as any);
@@ -316,6 +349,54 @@ test('runTask:写"开始"和"完成"消息到 messageRepo', async () => {
   const systemMsgs = msgs.filter((m) => m.type === 'system');
   assert.ok(systemMsgs.some((m) => m.content.includes('开始任务')));
   assert.ok(systemMsgs.some((m) => m.content.includes('完成')));
+});
+
+test('runTask:私有执行保留任务结果但不写 worker 开始、输出或完成消息', async () => {
+  const reg = new FakeRegistry();
+  reg.set('p1', new FakeProvider([{
+    text: '仅供执行审查查看的原始输出',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    usage: { inputTokens: 2, outputTokens: 3 },
+  }]));
+  const rt = new AgentRuntime(reg as any);
+
+  const result = await rt.runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    { autoApprove: 'always', suppressProjectMessages: true },
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(
+    new TaskRepo().get('t1')?.outputSummary,
+    '仅供执行审查查看的原始输出',
+  );
+  assert.deepEqual(new MessageRepo().listByProject('p1'), []);
+});
+
+test('runTask:私有执行失败时保留任务错误但不写 worker 失败消息', async () => {
+  const reg = new FakeRegistry();
+  reg.set('p1', {
+    async chat(): Promise<ChatResponse> {
+      throw new Error('私有 worker 失败详情');
+    },
+  } as FakeProvider);
+  const rt = new AgentRuntime(reg as any);
+
+  const result = await rt.runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    { autoApprove: 'always', suppressProjectMessages: true },
+  );
+
+  assert.equal(result.success, false);
+  assert.match(new TaskRepo().get('t1')?.error ?? '', /私有 worker 失败详情/);
+  assert.deepEqual(new MessageRepo().listByProject('p1'), []);
 });
 
 test('runTask:tool call 消息也写到 messageRepo', async () => {

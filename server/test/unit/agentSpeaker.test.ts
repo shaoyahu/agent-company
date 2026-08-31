@@ -277,6 +277,49 @@ test('LLM speaker 使用完整提示词且只调用一次 provider.chat', async 
   assert.match(prompt, /"decision":"speak"/);
 });
 
+test('群聊新消息图片附件作为 image block 传给 LLM', async () => {
+  let request: ChatRequest | undefined;
+  const provider: LLMProvider = {
+    id: 'llm-a',
+    type: 'openai',
+    async chat(received) {
+      request = received;
+      return {
+        text: '{"decision":"skip"}',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 2 },
+      };
+    },
+    async *stream() {
+      throw new Error('禁止流式执行');
+    },
+  };
+
+  await createAgentSpeaker(makeDeps({
+    getProvider: () => provider,
+  })).decideAndSpeak({
+    ...speakerInput(),
+    newMessages: [{
+      ...newMessages[0]!,
+      attachments: [{
+        name: 'eye.png',
+        size: 3,
+        mimeType: 'image/png',
+        contentBase64: 'YWJj',
+      }],
+    }],
+  });
+
+  const userMessage = request!.messages[1]!;
+  assert.ok(Array.isArray(userMessage.content));
+  assert.deepEqual(userMessage.content.at(-1), {
+    type: 'image',
+    data: 'YWJj',
+    mimeType: 'image/png',
+  });
+});
+
 test('LLM provider 返回 tool_use 时仍只调用一次且不执行工具', async () => {
   const companyRoot = mkdtempSync(join(tmpdir(), 'agent-speaker-tool-'));
   const marker = join(companyRoot, 'projects', 'tool-executed.txt');

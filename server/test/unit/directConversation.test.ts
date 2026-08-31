@@ -110,6 +110,34 @@ test('私聊唯一 Agent 不等待 cooldown，基于含当前消息的最近历�
   ]);
 });
 
+test('私聊历史中的图片附件作为 image block 传给 LLM', async () => {
+  let messages: LLMMessage[] = [];
+  await generateDirectReply(conversation, agent.id, makeDeps({
+    getHistory: () => [{
+      ...history[2]!,
+      attachments: [{
+        name: 'eye.png',
+        size: 3,
+        mimeType: 'image/png',
+        contentBase64: 'YWJj',
+      }],
+    }],
+    executeAgent: async (_agent, receivedMessages) => {
+      messages = receivedMessages;
+      return '看到了';
+    },
+  }));
+
+  assert.deepEqual(messages, [{
+    role: 'user',
+    name: 'human:boss',
+    content: [
+      { type: 'text', text: '当前问题' },
+      { type: 'image', data: 'YWJj', mimeType: 'image/png' },
+    ],
+  }]);
+});
+
 test('私聊拒绝错误会话类型、错误成员和不存在的 Agent', async () => {
   await assert.rejects(
     generateDirectReply({ ...conversation, kind: 'group' }, agent.id, makeDeps()),

@@ -1,4 +1,6 @@
+import { isAbsolute } from 'node:path';
 import type { WorkflowTaskTemplate } from '../types/company.js';
+import type { VerificationCommand } from '../execution/gitGuard.js';
 import type {
   LlmCondition,
   WorkflowCondition,
@@ -9,6 +11,7 @@ import type {
 } from './model.js';
 
 const LOOP_ITERATION_LIMITS = new Set([3, 10, 20, 40, 100]);
+const MAX_VERIFICATION_TIMEOUT_MS = 300_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -16,6 +19,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonBlankString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function parallelExitNumber(sourceHandle: unknown): number | null {
+  if (typeof sourceHandle !== 'string') return null;
+  const matched = /^parallel-([1-5])$/.exec(sourceHandle);
+  return matched ? Number(matched[1]) : null;
 }
 
 function inputIds(value: unknown): string[] {
@@ -36,6 +45,33 @@ function maxIterations(value: unknown): 3 | 10 | 20 | 40 | 100 | null {
   if (value <= 20) return 20;
   if (value <= 40) return 40;
   return 100;
+}
+
+export function normalizeVerificationCommands(
+  value: unknown,
+): VerificationCommand[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error('阶段验证命令必须是数组');
+  return value.map((item) => {
+    if (
+      !isRecord(item)
+      || !isNonBlankString(item.command)
+      || !isAbsolute(item.command)
+      || item.command.includes('\0')
+      || !Array.isArray(item.args)
+      || item.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
+      || !Number.isSafeInteger(item.timeoutMs)
+      || (item.timeoutMs as number) < 1
+      || (item.timeoutMs as number) > MAX_VERIFICATION_TIMEOUT_MS
+    ) {
+      throw new Error('阶段验证命令配置无效');
+    }
+    return {
+      command: item.command,
+      args: [...item.args] as string[],
+      timeoutMs: item.timeoutMs as number,
+    };
+  });
 }
 
 function normalizeLlmCondition(value: unknown): LlmCondition {
@@ -91,6 +127,13 @@ export function normalizeWorkflowGraph(value: unknown): WorkflowGraph {
           agentId: typeof rawValue.agentId === 'string' ? rawValue.agentId : '',
           inputNodeIds: inputIds(rawValue.inputNodeIds),
           prompt: typeof rawValue.prompt === 'string' ? rawValue.prompt : legacyPrompt,
+          ...(rawValue.verificationCommands === undefined
+            ? {}
+            : {
+                verificationCommands: normalizeVerificationCommands(
+                  rawValue.verificationCommands,
+                ),
+              }),
         });
         break;
       }
@@ -102,8 +145,25 @@ export function normalizeWorkflowGraph(value: unknown): WorkflowGraph {
           name: isNonBlankString(rawValue.name) ? rawValue.name : rawValue.type === 'scheduler_approval' ? '审批判断' : rawValue.id,
           description: typeof rawValue.description === 'string' ? rawValue.description : '',
           inputNodeIds: inputIds(rawValue.inputNodeIds),
+          ...(Number.isSafeInteger(rawValue.conditionExitCount)
+            ? { conditionExitCount: rawValue.conditionExitCount as number }
+            : {}),
+          ...(Array.isArray(rawValue.conditions)
+            ? { conditions: rawValue.conditions.map(normalizeLlmCondition) }
+            : {}),
         });
         break;
+        case 'parallel_split':
+        case 'parallel_join':
+          nodes.push({
+            ...base,
+            type: rawValue.type,
+            name: isNonBlankString(rawValue.name)
+              ? rawValue.name
+              : rawValue.type === 'parallel_split' ? '并行分支' : '并行汇合',
+            description: typeof rawValue.description === 'string' ? rawValue.description : '',
+          });
+          break;
       case 'loop_start':
         nodes.push({
           ...base,
@@ -171,6 +231,11 @@ export function normalizeWorkflowGraph(value: unknown): WorkflowGraph {
       source,
       target,
       ...(typeof rawValue.label === 'string' ? { label: rawValue.label } : {}),
+      ...(typeof rawValue.sourceHandle === 'string' ? { sourceHandle: rawValue.sourceHandle } : {}),
+      ...(typeof rawValue.targetHandle === 'string' ? { targetHandle: rawValue.targetHandle } : {}),
+      ...(Number.isSafeInteger(rawValue.conditionIndex)
+        ? { conditionIndex: rawValue.conditionIndex as number }
+        : {}),
     };
     if (rawValue.type === 'condition' || rawValue.type === 'approved') {
       edges.push({ ...base, type: 'condition', condition: normalizeLlmCondition(rawValue.condition) });
@@ -204,24 +269,48 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   if (!isRecord(graph) || graph.version !== 1 || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
     return ['流程图必须包含 version=1、nodes 数组和 edges 数组'];
   }
-  const nodes = graph.nodes;
-  const edges = graph.edges;
+  const rawNodes = graph.nodes as unknown[];
+  const rawEdges = graph.edges as unknown[];
+  const nodes = rawNodes.filter(isRecord) as unknown as WorkflowNode[];
+  const edges = rawEdges.filter(isRecord) as unknown as WorkflowEdge[];
+  const nodeTypes = new Set(['start', 'stage', 'condition', 'parallel_split', 'parallel_join', 'loop_start', 'loop_end', 'end']);
+  const edgeTypes = new Set(['default', 'condition', 'loop_back']);
   const nodesById = new Map<string, WorkflowNode>();
-  for (const node of nodes) {
+  for (const rawNode of rawNodes) {
+    if (!isRecord(rawNode)) {
+      errors.push('流程图节点格式无效');
+      continue;
+    }
+    const node = rawNode as unknown as WorkflowNode;
     if (!isNonBlankString(node.id)) {
       errors.push('节点 ID 不能为空');
       continue;
     }
     if (nodesById.has(node.id)) errors.push(`存在重复的节点 ID“${node.id}”`);
     nodesById.set(node.id, node);
+    if (!nodeTypes.has(node.type)) {
+      errors.push(`不支持的流程图节点类型：${String(node.type)}`);
+      continue;
+    }
     if (node.type === 'stage') {
       if (!isNonBlankString(node.stage) || !isNonBlankString(node.name)) errors.push(`阶段节点“${node.id}”的标识和名称不能为空`);
-      if (!isNonBlankString(node.agentId)) errors.push(`阶段节点“${node.id}”必须选择 Agent`);
       if (!Array.isArray(node.inputNodeIds) || node.inputNodeIds.some(id => !isNonBlankString(id))) errors.push(`阶段节点“${node.id}”的接收信息必须是节点 ID 数组`);
+      try {
+        normalizeVerificationCommands(node.verificationCommands);
+      } catch (error) {
+        errors.push(
+          `阶段节点“${node.id}”验证命令无效：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
     }
     if (node.type === 'condition') {
       if (!isNonBlankString(node.name)) errors.push(`条件节点“${node.id}”的名称不能为空`);
       if (!Array.isArray(node.inputNodeIds) || node.inputNodeIds.some(id => !isNonBlankString(id))) errors.push(`条件节点“${node.id}”的接收信息必须是节点 ID 数组`);
+    }
+    if ((node.type === 'parallel_split' || node.type === 'parallel_join') && !isNonBlankString(node.name)) {
+      errors.push(`并行节点“${node.id}”的名称不能为空`);
     }
     if (node.type === 'loop_start') {
       if (!isNonBlankString(node.loopId) || !LOOP_ITERATION_LIMITS.has(node.maxIterations ?? -1) && node.maxIterations !== null) {
@@ -238,9 +327,20 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   if (nodes.filter(node => node.type === 'end').length < 1) errors.push('流程图至少需要一个 end 节点');
 
   const edgesBySource = new Map<string, WorkflowEdge[]>();
-  for (const edge of edges) {
+  const incomingCount = new Map<string, number>();
+  const normalIncomingCount = new Map<string, number>();
+  for (const rawEdge of rawEdges) {
+    if (!isRecord(rawEdge)) {
+      errors.push('流程图边格式无效');
+      continue;
+    }
+    const edge = rawEdge as unknown as WorkflowEdge;
     if (!isNonBlankString(edge.id) || !isNonBlankString(edge.source) || !isNonBlankString(edge.target)) {
       errors.push('边 ID、起点和终点不能为空');
+      continue;
+    }
+    if (!edgeTypes.has(edge.type)) {
+      errors.push(`不支持的流程图边类型：${String(edge.type)}`);
       continue;
     }
     if (!nodesById.has(edge.source) || !nodesById.has(edge.target)) errors.push(`边“${edge.id}”引用了不存在的节点`);
@@ -252,25 +352,158 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
     const sourceEdges = edgesBySource.get(edge.source) ?? [];
     sourceEdges.push(edge);
     edgesBySource.set(edge.source, sourceEdges);
+    incomingCount.set(edge.target, (incomingCount.get(edge.target) ?? 0) + 1);
+    if (edge.type !== 'loop_back') {
+      normalIncomingCount.set(edge.target, (normalIncomingCount.get(edge.target) ?? 0) + 1);
+    }
   }
+
+  const parallelJoinGroups = new Map<string, {
+    splitNodeId: string;
+    branchNodeIds: Set<string>;
+  }>();
 
   for (const node of nodes) {
     const outgoing = edgesBySource.get(node.id) ?? [];
-    if ((node.type === 'start' || node.type === 'stage' || node.type === 'loop_start') && (outgoing.length !== 1 || outgoing[0]?.type !== 'default')) {
+    if ((node.type === 'start' || node.type === 'stage' || node.type === 'loop_start' || node.type === 'parallel_join') && (outgoing.length !== 1 || outgoing[0]?.type !== 'default')) {
       errors.push(`节点“${node.id}”必须有且仅有一个默认出口`);
     }
+    if (node.type === 'parallel_split' && (outgoing.length < 2 || outgoing.length > 5 || outgoing.some(edge => edge.type !== 'default'))) {
+      errors.push(`并行分支节点“${node.id}”必须有二至五个默认出口`);
+    }
+      if (node.type === 'parallel_split') {
+        const usedIndexes = new Set<number>();
+        let joinNodeId: string | undefined;
+        for (const edge of outgoing) {
+          const exitNumber = parallelExitNumber(edge.sourceHandle);
+          if (exitNumber === null) {
+            errors.push(`并行分支边“${edge.id}”必须使用 parallel-1 至 parallel-${outgoing.length} 的出口编号`);
+            continue;
+          }
+          if (exitNumber > outgoing.length) {
+            errors.push(`并行分支边“${edge.id}”引用了未配置的并行出口`);
+            continue;
+          }
+          if (usedIndexes.has(exitNumber)) {
+            errors.push(`并行分支节点“${node.id}”的出口 ${exitNumber} 被重复连接`);
+            continue;
+          }
+          usedIndexes.add(exitNumber);
+          const branchNode = nodesById.get(edge.target);
+          if (branchNode?.type !== 'stage') {
+            errors.push(`并行出口“${edge.sourceHandle}”必须直接连接阶段节点`);
+            continue;
+          }
+          const branchOutgoing = edgesBySource.get(branchNode.id) ?? [];
+          const branchTarget = branchOutgoing[0]
+            ? nodesById.get(branchOutgoing[0].target)
+            : undefined;
+          if (
+            branchOutgoing.length !== 1
+            || branchOutgoing[0]?.type !== 'default'
+            || branchTarget?.type !== 'parallel_join'
+          ) {
+            errors.push(`并行分支阶段“${branchNode.id}”必须直接连接到并行汇合节点`);
+            continue;
+          }
+          if (joinNodeId && joinNodeId !== branchTarget.id) {
+            errors.push(`并行分支节点“${node.id}”的分支必须汇合到同一个并行汇合节点`);
+            continue;
+          }
+          joinNodeId = branchTarget.id;
+          const existingGroup = parallelJoinGroups.get(branchTarget.id);
+          if (existingGroup && existingGroup.splitNodeId !== node.id) {
+            errors.push(`并行汇合节点“${branchTarget.id}”只能接收同一个并行分支节点的分支入线`);
+          } else {
+            const group = existingGroup ?? {
+              splitNodeId: node.id,
+              branchNodeIds: new Set<string>(),
+            };
+            group.branchNodeIds.add(branchNode.id);
+            parallelJoinGroups.set(branchTarget.id, group);
+          }
+        }
+        for (let index = 1; index <= outgoing.length; index += 1) {
+          if (!usedIndexes.has(index)) {
+            errors.push(`并行分支节点“${node.id}”缺少 parallel-${index} 出口`);
+          }
+        }
+      }
+    if (node.type === 'parallel_join' && ((incomingCount.get(node.id) ?? 0) < 2 || (incomingCount.get(node.id) ?? 0) > 5)) {
+      errors.push(`并行汇合节点“${node.id}”必须有二至五条入线`);
+    }
     if (node.type === 'condition') {
-      const conditions = outgoing.filter(edge => edge.type === 'condition').length;
+      const conditionEdges = outgoing.filter(edge => edge.type === 'condition');
+      const conditions = conditionEdges.length;
       const defaults = outgoing.filter(edge => edge.type === 'default').length;
-      if (conditions < 1 || conditions > 5 || defaults !== 1 || outgoing.length !== conditions + defaults) errors.push(`条件节点“${node.id}”必须有一至五个条件出口和一个默认出口`);
+      const configured = node.conditionExitCount ?? conditions;
+      if (
+        !Number.isSafeInteger(configured)
+        || configured < 1
+        || configured > 5
+        || conditions > configured
+        || defaults !== 1
+        || outgoing.length !== conditions + defaults
+      ) errors.push(`条件节点“${node.id}”必须配置一至五个条件出口和一个默认出口`);
+      const usedIndexes = new Set<number>();
+      conditionEdges.forEach((edge, index) => {
+        const conditionIndex = edge.conditionIndex ?? index + 1;
+        if (
+          !Number.isSafeInteger(conditionIndex)
+          || conditionIndex < 1
+          || conditionIndex > configured
+        ) {
+          errors.push(`条件边“${edge.id}”引用了未配置的条件出口`);
+          return;
+        }
+        if (usedIndexes.has(conditionIndex)) {
+          errors.push(`条件节点“${node.id}”的条件 ${conditionIndex} 被重复连接`);
+          return;
+        }
+        usedIndexes.add(conditionIndex);
+      });
     }
     if (node.type === 'loop_end') {
       if (outgoing.filter(edge => edge.type === 'default').length !== 1 || outgoing.filter(edge => edge.type === 'loop_back').length !== 1 || outgoing.length !== 2) errors.push(`循环判断节点“${node.id}”必须各有一个默认和循环回边出口`);
     }
     if (node.type === 'end' && outgoing.length > 0) errors.push(`结束节点“${node.id}”不能有出口`);
   }
+  for (const node of nodes) {
+    if (node.type !== 'parallel_join') continue;
+    const group = parallelJoinGroups.get(node.id);
+    const incoming = edges
+      .filter(edge => edge.target === node.id && edge.type !== 'loop_back')
+      .map(edge => edge.source);
+    if (!group || incoming.some(source => !group.branchNodeIds.has(source))) {
+      errors.push(`并行汇合节点“${node.id}”只能接收同一个并行分支节点的分支入线`);
+    }
+  }
+  for (const node of nodes) {
+    if (node.type === 'start' || node.type === 'parallel_join') continue;
+    if ((normalIncomingCount.get(node.id) ?? 0) > 1) errors.push(`节点“${node.id}”有多条入线，请使用并行汇合节点`);
+  }
 
   const normalEdges = edges.filter(edge => edge.type !== 'loop_back');
+  const startNode = nodes.find(node => node.type === 'start');
+  if (startNode) {
+    const reachable = new Set<string>([startNode.id]);
+    const pending = [startNode.id];
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (!current) continue;
+      for (const edge of normalEdges) {
+        if (edge.source !== current || !nodesById.has(edge.target) || reachable.has(edge.target)) continue;
+        reachable.add(edge.target);
+        pending.push(edge.target);
+      }
+    }
+    for (const node of nodes) {
+      if (!reachable.has(node.id)) {
+        errors.push(`start 无法到达节点“${node.id}”`);
+      }
+    }
+  }
+
   const incoming = new Map<string, string[]>();
   for (const edge of normalEdges) {
     const values = incoming.get(edge.target) ?? [];
@@ -288,7 +521,9 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
       pending.push(...(incoming.get(current) ?? []));
     }
     for (const inputNodeId of Array.isArray(node.inputNodeIds) ? node.inputNodeIds : []) {
-      if (!upstream.has(inputNodeId)) errors.push(`节点“${node.id}”的接收信息“${inputNodeId}”不是图上游节点`);
+      if (!upstream.has(inputNodeId) && !isLoopFeedbackInput(graph, node.id, inputNodeId)) {
+        errors.push(`节点“${node.id}”的接收信息“${inputNodeId}”不是图上游节点`);
+      }
     }
   }
   for (const edge of edges) {
@@ -315,12 +550,58 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   return [...new Set(errors)];
 }
 
+function isLoopFeedbackInput(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+  sourceNodeId: string,
+): boolean {
+  const source = graph.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'loop_end' }> => (
+      node.id === sourceNodeId && node.type === 'loop_end'
+    ),
+  );
+  if (!source || targetNodeId === source.id || targetNodeId === source.startNodeId) return false;
+
+  const start = graph.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'loop_start' }> => (
+      node.id === source.startNodeId
+      && node.type === 'loop_start'
+      && node.loopId === source.loopId
+    ),
+  );
+  if (!start) return false;
+
+  const visited = new Set<string>();
+  const pending = [start.id];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || visited.has(current) || current === source.id) continue;
+    if (current === targetNodeId) return true;
+    visited.add(current);
+    pending.push(
+      ...graph.edges
+        .filter((edge) => edge.source === current && edge.type !== 'loop_back')
+        .map((edge) => edge.target),
+    );
+  }
+  return false;
+}
+
+export function getLoopFeedbackInputNodeIds(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+): string[] {
+  if (!isNonBlankString(targetNodeId)) return [];
+  return graph.nodes
+    .filter((node) => node.type === 'loop_end' && isLoopFeedbackInput(graph, targetNodeId, node.id))
+    .map((node) => node.id);
+}
+
 function validateCondition(condition: LlmCondition, label: string, errors: string[]): void {
   if (!isRecord(condition) || condition.type !== 'llm_judgment') {
     errors.push(`${label}必须使用 LLM 判断`);
     return;
   }
-  if (!isNonBlankString(condition.agentId)) errors.push(`${label}的 agentId 不能为空`);
   if (!isNonBlankString(condition.prompt)) errors.push(`${label}的 prompt 不能为空`);
   if (!Array.isArray(condition.inputNodeIds) || condition.inputNodeIds.some(id => !isNonBlankString(id))) errors.push(`${label}的 inputNodeIds 必须是节点 ID 数组`);
 }

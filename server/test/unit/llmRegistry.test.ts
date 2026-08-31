@@ -16,6 +16,7 @@ function makeYamlCfg(over: Partial<ProviderConfig> = {}): ProviderConfig {
   envKeysToCleanup.push(envName);
   return {
     id,
+    displayName: id,
     type: 'anthropic',
     apiKey: 'test-key-' + id,
     endpoint: 'https://api.example.com/v1/messages',
@@ -32,6 +33,7 @@ function makeDbProvider(over: Partial<StoredProvider> = {}): StoredProvider {
   envKeysToCleanup.push(envName);
   return {
     id,
+    displayName: id,
     type: 'anthropic',
     apiKey: 'test-key-' + id,
     endpoint: 'https://api.example.com/v1/messages',
@@ -78,6 +80,14 @@ test('LLMRegistry — list() 应包含真实 model(球球 review 2026-08-15 bug)
   const list = r.list();
   assert.equal(list[0].model, 'claude-haiku-4-5', 'model 不应是 "unknown"');
   assert.notEqual(list[0].model, 'unknown');
+});
+
+test('LLMRegistry — db provider list() 应包含 displayName', () => {
+  const r = new LLMRegistry();
+  r.init([], [makeDbProvider({ id: 'db-qwen', displayName: '阿里通义' })]);
+  const list = r.list();
+  assert.equal(list[0].id, 'db-qwen');
+  assert.equal(list[0].displayName, '阿里通义');
 });
 
 test('LLMRegistry — type 字段也走 metadata(球球 review 同步修的)', () => {
@@ -193,6 +203,74 @@ test('LLMRegistry — apiKey 为空 抛错(不静默通过)', () => {
   delete process.env['PI_LLM_API_KEY_NOKEY'];
   assert.throws(
     () => r.init([{ id: 'nokey', type: 'anthropic', apiKey: '', model: 'x', source: 'yaml' }], []),
-    /apiKey 为空/,
+    /缺少 API 密钥/,
+  );
+});
+
+test('LLMRegistry — 本机 OpenAI 兼容端点允许空 apiKey', () => {
+  const registry = new LLMRegistry();
+
+  assert.doesNotThrow(() => registry.init([{
+    id: 'local-ollama',
+    type: 'openai',
+    apiKey: '',
+    endpoint: 'http://localhost:11434/v1/chat/completions',
+    model: 'qwen3.8:27b',
+    source: 'yaml',
+  }], []));
+  assert.ok(registry.get('local-ollama'));
+});
+
+test('LLMRegistry — 本机 Anthropic 兼容端点允许空 apiKey', () => {
+  const registry = new LLMRegistry();
+
+  assert.doesNotThrow(() => registry.init([{
+    id: 'local-ollama-messages',
+    type: 'anthropic',
+    apiKey: '',
+    endpoint: 'http://localhost:11434/v1/messages',
+    model: 'qwen3-vl:30b-a3b-instruct-q4_K_M',
+    source: 'yaml',
+  }], []));
+  assert.ok(registry.get('local-ollama-messages'));
+});
+
+test('LLMRegistry — 远程端点仍要求 apiKey', () => {
+  const registry = new LLMRegistry();
+
+  assert.throws(
+    () => registry.init([{
+      id: 'remote-openai',
+      type: 'openai',
+      apiKey: '',
+      endpoint: 'https://api.example.com/v1/chat/completions',
+      model: 'example-model',
+      source: 'yaml',
+    }], []),
+    /API 密钥/,
+  );
+});
+
+test('LLMRegistry — 拒绝非法 maxTokens 和 temperature', () => {
+  const r = new LLMRegistry();
+  assert.throws(
+    () => r.init([makeYamlCfg({ maxTokens: 0 })], []),
+    /maxTokens 必须是 1 到 1000000 之间的整数/,
+  );
+  assert.throws(
+    () => r.init([makeYamlCfg({ temperature: 2.1 })], []),
+    /temperature 必须是 0 到 2 之间的有限数字/,
+  );
+});
+
+test('LLMRegistry — 拒绝来自 YAML 和数据库的非法 endpoint', () => {
+  const registry = new LLMRegistry();
+  assert.throws(
+    () => registry.init([makeYamlCfg({ endpoint: 'not-a-url' })], []),
+    /endpoint 必须是合法的绝对 URL/,
+  );
+  assert.throws(
+    () => registry.init([], [makeDbProvider({ endpoint: 'ftp://example.com/model' })]),
+    /endpoint 仅支持 http 或 https URL/,
   );
 });

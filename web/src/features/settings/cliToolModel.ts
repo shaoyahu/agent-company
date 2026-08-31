@@ -105,13 +105,36 @@ export function applyDiscoveredCli(value: unknown): DiscoveredCliSelection {
   }
 
   const recommended = preset === 'claude'
-    ? { argsTemplate: '-p {prompt:q}', staticModels: ['default'] }
+    ? {
+        argsTemplate: '-p {prompt:q}',
+        staticModels: [],
+        modelsCommand: '/model',
+        modelsParser: {
+          type: 'regex' as const,
+          pattern: '(?:Available:|,)\\s*([A-Za-z0-9_.:-]+(?:\\[[^\\]]+\\])?)(?=,|,?\\s+or\\s+a\\s+full\\s+model\\s+ID\\.)',
+        },
+      }
     : preset === 'codex'
-      ? { argsTemplate: 'exec --skip-git-repo-check --sandbox workspace-write {prompt:q}', staticModels: ['default'] }
+      ? {
+          argsTemplate: 'exec --skip-git-repo-check --sandbox workspace-write {prompt:q}',
+          staticModels: ['default'],
+          modelsCommand: '',
+          modelsParser: { type: 'lines' as const },
+        }
       : preset === 'gemini'
-        ? { argsTemplate: '-p {prompt:q} --model {model}', staticModels: ['auto', 'pro', 'flash', 'flash-lite'] }
+        ? {
+            argsTemplate: '-p {prompt:q} --model {model}',
+            staticModels: ['auto', 'pro', 'flash', 'flash-lite'],
+            modelsCommand: '',
+            modelsParser: { type: 'lines' as const },
+          }
         : preset === 'opencode'
-          ? { argsTemplate: 'run {prompt:q}', staticModels: ['default'] }
+          ? {
+              argsTemplate: 'run {prompt:q}',
+              staticModels: [],
+              modelsCommand: 'models',
+              modelsParser: { type: 'lines' as const },
+            }
           : null;
   if (recommended) {
     return {
@@ -122,6 +145,8 @@ export function applyDiscoveredCli(value: unknown): DiscoveredCliSelection {
         argsTemplate: recommended.argsTemplate,
         stdinTemplate: '',
         staticModels: recommended.staticModels,
+        modelsCommand: recommended.modelsCommand,
+        modelsParser: recommended.modelsParser,
       }),
     };
   }

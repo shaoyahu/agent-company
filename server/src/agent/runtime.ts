@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { existsSync, mkdirSync } from 'node:fs';
 import type { LLMRegistry } from '../llm/registry.js';
 import type { LLMMessage, StreamChunk, ToolCall, ChatResponse } from '../llm/types.js';
@@ -8,8 +8,63 @@ import { getSkillsForAgent } from '../skills/scanner.js';
 import { runCliAgent } from './cliExecutor.js';
 import { discoverCliModels } from './cliModels.js';
 import { CustomToolRepo } from '../store/customTools.js';
-import { MessageRepo, TaskRepo, AgentStatusRepo, DeliverableRepo } from '../store/repository.js';
-import type { AgentConfig, Task } from '../types/company.js';
+import {
+  MessageRepo,
+  TaskRepo,
+  AgentStatusRepo,
+  DeliverableRepo,
+  ProjectRepo,
+} from '../store/repository.js';
+import { getDBPath } from '../store/db.js';
+import {
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+  type ExecutionRun,
+  type RepositoryBinding,
+} from '../store/execution.js';
+import { ApprovalBroker } from '../execution/approvalBroker.js';
+import { ArtifactStore } from '../execution/artifactStore.js';
+import { ExecutionRecorder } from '../execution/executionRecorder.js';
+import {
+  ExecutionAlreadyRunningError,
+  ExecutionService,
+  type StartExecutionInput,
+} from '../execution/executionService.js';
+import { GitGuard } from '../execution/gitGuard.js';
+import { CliHarnessExecutor } from '../execution/harnessExecutor.js';
+import {
+  parseExecutionPermission,
+  type ExecutionPermission,
+} from '../execution/model.js';
+import { classifyToolPermission, PermissionPolicy } from '../execution/permissionPolicy.js';
+import { RepositoryManager } from '../execution/repositoryManager.js';
+import { normalizeVerificationCommands } from '../workflows/graph.js';
+import type { AgentConfig, Deliverable, Task } from '../types/company.js';
+
+function artifactCount(value: unknown): string {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? String(value)
+    : '未知';
+}
+
+function isTerminalExecutionRun(run: ExecutionRun): boolean {
+  return run.status === 'completed'
+    || run.status === 'failed'
+    || run.status === 'cancelled'
+    || run.status === 'security_blocked';
+}
+
+function executionMigrationBlockedReason(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  return value.trim().slice(0, 2_000);
+}
+
+function isLocalExecutionPermission(permission: ExecutionPermission): boolean {
+  return permission === 'workspace.read'
+    || permission === 'workspace.write'
+    || permission === 'command.general'
+    || permission.startsWith('git.');
+}
 
 /**
  * Agent 运行时事件 - 推给前端 / 日志
@@ -30,7 +85,24 @@ export interface TaskRunResult {
   inputTokens: number;
   outputTokens: number;
   durationMs: number;
+  executionRunId?: string;
+  artifactIds?: string[];
   error?: string;
+}
+
+export interface AgentRuntimeExecutionDependencies {
+  executionService: Pick<ExecutionService, 'start' | 'getByIdempotencyKey'>;
+  repositoryManager: Pick<RepositoryManager, 'inspectRepository' | 'createIntegrationWorktree'>;
+  artifacts: Pick<ArtifactStore, 'listByExecutionRunAndProject' | 'writeJson'>;
+  repositoryBindings?: Pick<RepositoryBindingRepo, 'getByProject'>;
+}
+
+export interface AgentRuntimeOptions {
+  thinking?: boolean;
+  autoApprove?: 'always' | 'never' | 'prompt';
+  authorize?: ToolContext['authorize'];
+  suppressProjectMessages?: boolean;
+  managerTask?: boolean;
 }
 
 /**
@@ -48,15 +120,21 @@ export class AgentRuntime {
   private taskRepo: TaskRepo;
   private statusRepo: AgentStatusRepo;
   private deliverableRepo: DeliverableRepo;
+  private repositoryBindings: Pick<RepositoryBindingRepo, 'getByProject'>;
+  private managedExecution?: AgentRuntimeExecutionDependencies;
 
   constructor(
     private llmRegistry: LLMRegistry,
     private companyRoot?: string,
+    managedExecution?: AgentRuntimeExecutionDependencies,
   ) {
     this.messageRepo = new MessageRepo();
     this.taskRepo = new TaskRepo();
     this.statusRepo = new AgentStatusRepo();
     this.deliverableRepo = new DeliverableRepo();
+    this.repositoryBindings = managedExecution?.repositoryBindings
+      ?? new RepositoryBindingRepo();
+    this.managedExecution = managedExecution;
   }
 
   subscribe(handler: (e: AgentEvent) => void): () => void {
@@ -91,32 +169,110 @@ export class AgentRuntime {
      * - thinking: 加 system prompt 指令(让 LLM 主动做 CoT)
      * - autoApprove: 'never' 时危险工具(bash / web_fetch / edit / write)直接返"老板拒绝"错误
      */
-    opts: {
-      thinking?: boolean;
-      autoApprove?: 'always' | 'never' | 'prompt';
-    } = {},
+    opts: AgentRuntimeOptions = {},
   ): Promise<TaskRunResult> {
     const start = Date.now();
+    const persistedBeforeClaim = this.taskRepo.get(task.id);
+    if (!persistedBeforeClaim || persistedBeforeClaim.projectId !== task.projectId) {
+      throw new Error(`任务“${task.id}”不存在或项目不匹配`);
+    }
+    const binding = this.repositoryBindings.getByProject(task.projectId);
+    const migrationBlocked = binding
+      ? undefined
+      : executionMigrationBlockedReason(
+          new ProjectRepo().get(task.projectId)?.metadata
+            .executionMigrationBlockedReason,
+        );
+    const expectedAttempt = persistedBeforeClaim.attempts;
+    const claimed = persistedBeforeClaim.status === 'pending'
+      && this.taskRepo.claim(task.id, 'pending', expectedAttempt);
+    const persistedTask = this.taskRepo.get(task.id);
+    if (!persistedTask) throw new Error(`任务“${task.id}”不存在`);
+
+    if (!claimed) {
+      if (agent.executor === 'cli' && binding) {
+        const observationAttempt = this.managedObservationAttempt(
+          task,
+          persistedBeforeClaim,
+          persistedTask,
+        );
+        if (observationAttempt !== undefined) {
+          const idempotencyKey = `task:${persistedTask.id}:attempt:${observationAttempt}`;
+          const execution = this.executionDependencies(projectDir);
+          const existingRun = execution.executionService
+            .getByIdempotencyKey(idempotencyKey);
+          if (existingRun && !isTerminalExecutionRun(existingRun)) {
+            throw new ExecutionAlreadyRunningError(existingRun);
+          }
+          if (existingRun) {
+            return this.projectManagedRun(
+              persistedTask,
+              agent,
+              channel,
+              existingRun,
+              execution,
+              0,
+              observationAttempt,
+              false,
+              Date.now(),
+              opts,
+            );
+          }
+        }
+      }
+      if (persistedTask.status === 'done' || persistedTask.status === 'failed') {
+        return this.persistedTaskResult(persistedTask);
+      }
+      if (persistedTask.status === 'running') {
+        throw new ExecutionAlreadyRunningError({
+          id: `task-${persistedTask.id}`,
+          status: 'running',
+        });
+      }
+      return this.persistedTaskResult(persistedTask);
+    }
+
     this.statusRepo.setStatus(agent.id, 'busy', task.id);
-    this.taskRepo.updateStatus(task.id, 'running');
 
     // 1. 写一条"开始"消息
-    this.messageRepo.create({
-      id: randomUUID(),
-      taskId: task.id,
-      projectId: task.projectId,
-      channel,
-      fromId: agent.id,
-      fromName: agent.name ?? agent.id,
-      fromRole: `${agent.department} · ${agent.role}`,
-      content: `📋 开始任务: ${task.title}`,
-      type: 'system',
-      mentions: [],
-    });
+    if (!opts.suppressProjectMessages) {
+      this.messageRepo.create({
+        id: randomUUID(),
+        taskId: task.id,
+        projectId: task.projectId,
+        channel,
+        fromId: agent.id,
+        fromName: agent.name ?? agent.id,
+        fromRole: `${agent.department} · ${agent.role}`,
+        content: `📋 开始任务: ${task.title}`,
+        type: 'system',
+        mentions: [],
+      });
+    }
 
     try {
-      // 分流:executor=cli 直接 spawn 本地 CLI(claude code / trae)
+      // 已绑定仓库的 CLI 只能进入受管 ExecutionService；旧项目保留兼容入口。
       if (agent.executor === 'cli') {
+        if (migrationBlocked) {
+          throw new Error(
+            `项目 Git 仓库迁移已阻断，拒绝执行 CLI/文件工具：${migrationBlocked}`,
+          );
+        }
+        if (binding) {
+          return await this.runManagedCliTask(
+            task,
+            agent,
+            projectDir,
+            channel,
+            binding,
+            expectedAttempt,
+            true,
+            opts,
+          );
+        }
+        if (opts.managerTask) {
+          throw new Error('主理人 CLI 任务必须先绑定 Git 仓库');
+        }
         if (!agent.cliTool || !agent.cliModel) throw new Error(`Agent '${agent.id}' 未配置 CLI 工具或模型`);
         const cliTool = new CustomToolRepo().getByName(agent.cliTool);
         if (!cliTool) throw new Error(`CLI '${agent.cliTool}' 不存在`);
@@ -151,22 +307,24 @@ export class AgentRuntime {
           outputTokens: 0,
           durationMs: finalResult.durationMs,
           error: finalResult.error,
-        });
+            }, expectedAttempt);
         // 写"完成"消息
-        this.messageRepo.create({
-          id: randomUUID(),
-          taskId: task.id,
-          projectId: task.projectId,
-          channel,
-          fromId: agent.id,
-          fromName: agent.name ?? agent.id,
-          fromRole: `${agent.department} · ${agent.role}`,
-          content: finalResult.success
-            ? `✅ 完成(${cliResult.command} exit 0,${cliResult.durationMs}ms)\n\n${finalResult.outputSummary}`
-            : `❌ 失败: ${finalResult.error}`,
-          type: 'system',
-          mentions: [],
-        });
+        if (!opts.suppressProjectMessages) {
+          this.messageRepo.create({
+            id: randomUUID(),
+            taskId: task.id,
+            projectId: task.projectId,
+            channel,
+            fromId: agent.id,
+            fromName: agent.name ?? agent.id,
+            fromRole: `${agent.department} · ${agent.role}`,
+            content: finalResult.success
+              ? `✅ 完成(${cliResult.command} exit 0,${cliResult.durationMs}ms)\n\n${finalResult.outputSummary}`
+              : `❌ 失败: ${finalResult.error}`,
+            type: 'system',
+            mentions: [],
+          });
+        }
         this.statusRepo.setStatus(agent.id, 'idle');
         this.emit({ type: 'done', taskId: task.id, result: finalResult });
         return finalResult;
@@ -188,7 +346,17 @@ export class AgentRuntime {
       ];
 
       // 5. chat loop
-      const result = await this.chatLoop(messages, toolDefs, agent, task, projectDir, channel, opts);
+      const result = await this.chatLoop(
+        messages,
+        toolDefs,
+        agent,
+        task,
+        projectDir,
+        channel,
+        opts,
+        binding !== null,
+        migrationBlocked,
+      );
 
       // 6. 记录结果
       this.taskRepo.recordResult(task.id, {
@@ -198,7 +366,7 @@ export class AgentRuntime {
         outputTokens: result.outputTokens,
         durationMs: Date.now() - start,
         error: result.error,
-      });
+          }, expectedAttempt);
 
       // 7. 写交付物
       for (const f of result.outputFiles) {
@@ -213,26 +381,31 @@ export class AgentRuntime {
       }
 
       // 8. 写"完成"消息
-      this.messageRepo.create({
-        id: randomUUID(),
-        taskId: task.id,
-        projectId: task.projectId,
-        channel,
-        fromId: agent.id,
-        fromName: agent.name ?? agent.id,
-        fromRole: `${agent.department} · ${agent.role}`,
-        content: result.success
-          ? `✅ 完成: ${result.outputSummary || task.title}\n📁 产出: ${result.outputFiles.join(', ') || '(无文件)'}`
-          : `❌ 失败: ${result.error}`,
-        type: 'system',
-        mentions: [],
-      });
+      if (!opts.suppressProjectMessages) {
+        this.messageRepo.create({
+          id: randomUUID(),
+          taskId: task.id,
+          projectId: task.projectId,
+          channel,
+          fromId: agent.id,
+          fromName: agent.name ?? agent.id,
+          fromRole: `${agent.department} · ${agent.role}`,
+          content: result.success
+            ? `✅ 完成: ${result.outputSummary || task.title}\n📁 产出: ${result.outputFiles.join(', ') || '(无文件)'}`
+            : `❌ 失败: ${result.error}`,
+          type: 'system',
+          mentions: [],
+        });
+      }
 
       this.statusRepo.setStatus(agent.id, 'idle');
 
       this.emit({ type: 'done', taskId: task.id, result });
       return result;
     } catch (e: any) {
+      if (e instanceof ExecutionAlreadyRunningError) {
+        throw e;
+      }
       const error = e.message ?? String(e);
       this.taskRepo.recordResult(task.id, {
         outputFiles: [],
@@ -241,7 +414,7 @@ export class AgentRuntime {
         outputTokens: 0,
         durationMs: Date.now() - start,
         error,
-      });
+          }, expectedAttempt);
       this.statusRepo.setStatus(agent.id, 'idle');
       this.emit({ type: 'error', taskId: task.id, error });
       return {
@@ -340,24 +513,30 @@ ${thinkingHint}${approveHint}
     task: Task,
     projectDir: string,
     channel: string,
-    opts: { thinking?: boolean; autoApprove?: 'always' | 'never' | 'prompt' } = {},
+    opts: AgentRuntimeOptions = {},
+    managedRepositoryBound = false,
+    migrationBlocked?: string,
   ): Promise<TaskRunResult> {
     const maxIterations = 30; // 防死循环
     let totalInTokens = 0;
     let totalOutTokens = 0;
     const producedFiles = new Set<string>();
     let finalSummary = '';
+    const autoApprove = opts.autoApprove ?? 'never';
+    const externalAuthorize = opts.authorize;
     const ctx: ToolContext = {
       cwd: projectDir,
       companyRoot: this.resolveCompanyRoot(projectDir),
+      projectId: task.projectId,
       agentId: agent.id,
       taskId: task.id,
+      authorize: externalAuthorize ?? (async (permission) => {
+        if (managedRepositoryBound) return 'deny';
+        return autoApprove === 'always' || permission === 'workspace.read'
+          ? 'allow'
+          : 'deny';
+      }),
     };
-
-    // 球球 review 2026-08-16:授权 'never' 模式 — 危险工具直接返"老板拒绝"错误
-    // 危险工具列表:bash / write / edit / web_fetch(只读工具 read/glob/grep/list_files 不挡)
-    const DANGEROUS_TOOLS = new Set(['bash', 'write', 'edit', 'web_fetch']);
-    const autoApprove = opts.autoApprove ?? 'never';
 
     for (let i = 0; i < maxIterations; i++) {
       // 调 LLM
@@ -404,18 +583,20 @@ ${thinkingHint}${approveHint}
       // 推送文本
       if (response.text) {
         this.emit({ type: 'text', taskId: task.id, text: response.text });
-        this.messageRepo.create({
-          id: randomUUID(),
-          taskId: task.id,
-          projectId: task.projectId,
-          channel,
-          fromId: agent.id,
-          fromName: agent.name ?? agent.id,
-          fromRole: `${agent.department} · ${agent.role}`,
-          content: response.text,
-          type: 'message',
-          mentions: [],
-        });
+        if (!opts.suppressProjectMessages) {
+          this.messageRepo.create({
+            id: randomUUID(),
+            taskId: task.id,
+            projectId: task.projectId,
+            channel,
+            fromId: agent.id,
+            fromName: agent.name ?? agent.id,
+            fromRole: `${agent.department} · ${agent.role}`,
+            content: response.text,
+            type: 'message',
+            mentions: [],
+          });
+        }
         // 检测"总结"标识
         const sumMatch = response.text.match(/\[SUMMARY\]([\s\S]*?)\[\/SUMMARY\]/);
         if (sumMatch) finalSummary = sumMatch[1]!.trim();
@@ -433,40 +614,89 @@ ${thinkingHint}${approveHint}
       const toolResults: { id: string; result: ToolResult }[] = [];
       for (const tc of response.toolCalls) {
         this.emit({ type: 'tool_call', taskId: task.id, toolCall: tc });
-        this.messageRepo.create({
-          id: randomUUID(),
-          taskId: task.id,
-          projectId: task.projectId,
-          channel,
-          fromId: agent.id,
-          fromName: agent.name ?? agent.id,
-          fromRole: `${agent.department} · ${agent.role}`,
-          content: `${tc.name}(${JSON.stringify(tc.input).slice(0, 200)})`,
-          type: 'tool',
-          toolName: tc.name,
-          toolInput: tc.input,
-          mentions: [],
-        });
-
-        const handler = tools.get(tc.name);
-        if (!handler) {
-          const result: ToolResult = { success: false, output: `Unknown tool: ${tc.name}` };
-          toolResults.push({ id: tc.id, result });
-          continue;
+        if (!opts.suppressProjectMessages) {
+          this.messageRepo.create({
+            id: randomUUID(),
+            taskId: task.id,
+            projectId: task.projectId,
+            channel,
+            fromId: agent.id,
+            fromName: agent.name ?? agent.id,
+            fromRole: `${agent.department} · ${agent.role}`,
+            content: `${tc.name}(${JSON.stringify(tc.input).slice(0, 200)})`,
+            type: 'tool',
+            toolName: tc.name,
+            toolInput: tc.input,
+            mentions: [],
+          });
         }
 
-        // 球球 review 2026-08-16:授权 'never' 模式真接 — 危险工具直接拒绝
-        if ((autoApprove === 'never' || autoApprove === 'prompt') && DANGEROUS_TOOLS.has(tc.name)) {
+        const canonicalName = tools.resolveName(tc.name);
+        const handler = tools.get(canonicalName);
+        if (!handler) {
           const result: ToolResult = {
             success: false,
-            output: autoApprove === 'prompt'
-              ? `🚫 当前运行环境无法处理逐次确认，拒绝执行危险工具 ${tc.name}。请由用户显式改为“始终授权”后重试。`
-              : `🚫 老板设了"从不授权",拒绝执行危险工具 ${tc.name}。请由用户显式改为“始终授权”后重试。`,
+            output: `未知工具权限映射，拒绝执行工具 ${tc.name}`,
           };
           toolResults.push({ id: tc.id, result });
           this.emit({ type: 'tool_result', taskId: task.id, toolCallId: tc.id, result });
           continue;
         }
+
+        let permission: ExecutionPermission;
+        try {
+          permission = this.toolPermission(
+            canonicalName,
+            tc.input,
+            externalAuthorize === undefined,
+          );
+        } catch (error) {
+          const result: ToolResult = {
+            success: false,
+            output: error instanceof Error ? error.message : String(error),
+          };
+          toolResults.push({ id: tc.id, result });
+          this.emit({ type: 'tool_result', taskId: task.id, toolCallId: tc.id, result });
+          continue;
+        }
+        if (
+          migrationBlocked
+          && isLocalExecutionPermission(permission)
+        ) {
+          const result: ToolResult = {
+            success: false,
+            output: `项目 Git 仓库迁移已阻断，拒绝执行 CLI/文件工具：${migrationBlocked}`,
+          };
+          toolResults.push({ id: tc.id, result });
+          this.emit({
+            type: 'tool_result',
+            taskId: task.id,
+            toolCallId: tc.id,
+            result,
+          });
+          continue;
+        }
+        const decision = await ctx.authorize!(permission, {
+          toolName: canonicalName,
+          input: tc.input,
+        });
+        if (decision !== 'allow') {
+          const result: ToolResult = {
+            success: false,
+            output: managedRepositoryBound && externalAuthorize === undefined
+              ? `项目已绑定 Git 仓库，但未注入 Broker-backed 授权器，拒绝执行工具 ${tc.name}`
+              : externalAuthorize
+              ? decision === 'deny'
+                ? `权限 ${permission} 已禁止`
+                : `权限 ${permission} 的授权尚未完成`
+              : autoApprove === 'prompt'
+                ? `🚫 当前运行环境无法处理逐次确认，拒绝执行危险工具 ${tc.name}。请由用户显式改为“始终授权”后重试。`
+                : `🚫 老板设了"从不授权",拒绝执行危险工具 ${tc.name}。请由用户显式改为“始终授权”后重试。`,
+          };
+          toolResults.push({ id: tc.id, result });
+          this.emit({ type: 'tool_result', taskId: task.id, toolCallId: tc.id, result });
+          continue;
+          }
         let result: ToolResult;
         try {
           result = await handler(tc.input, ctx);
@@ -478,18 +708,20 @@ ${thinkingHint}${approveHint}
         }
         toolResults.push({ id: tc.id, result });
         this.emit({ type: 'tool_result', taskId: task.id, toolCallId: tc.id, result });
-        this.messageRepo.create({
-          id: randomUUID(),
-          taskId: task.id,
-          projectId: task.projectId,
-          channel,
-          fromId: 'tool',
-          fromName: tc.name,
-          content: result.output.slice(0, 5000),
-          type: 'tool',
-          toolName: tc.name,
-          mentions: [],
-        });
+        if (!opts.suppressProjectMessages) {
+          this.messageRepo.create({
+            id: randomUUID(),
+            taskId: task.id,
+            projectId: task.projectId,
+            channel,
+            fromId: 'tool',
+            fromName: tc.name,
+            content: result.output.slice(0, 5000),
+            type: 'tool',
+            toolName: tc.name,
+            mentions: [],
+          });
+        }
       }
 
       // 反馈给 LLM
@@ -511,6 +743,315 @@ ${thinkingHint}${approveHint}
       outputTokens: totalOutTokens,
       durationMs: 0,
     };
+  }
+
+  private managedObservationAttempt(
+    snapshot: Task,
+    beforeClaim: Task,
+    current: Task,
+  ): number | undefined {
+    if (current.status === 'running') {
+      return beforeClaim.status === 'pending'
+        ? beforeClaim.attempts
+        : current.attempts;
+    }
+    if (current.status !== 'done' && current.status !== 'failed') {
+      return undefined;
+    }
+    if (beforeClaim.status === 'pending') {
+      const expectedAttempts = current.status === 'failed'
+        ? beforeClaim.attempts + 1
+        : beforeClaim.attempts;
+      return current.attempts === expectedAttempts
+        ? beforeClaim.attempts
+        : undefined;
+    }
+    if (snapshot.status !== 'pending') return undefined;
+    const expectedAttempts = current.status === 'failed'
+      ? snapshot.attempts + 1
+      : snapshot.attempts;
+    return current.attempts === expectedAttempts
+      ? snapshot.attempts
+      : undefined;
+  }
+
+  private persistedTaskResult(task: Task): TaskRunResult {
+    return {
+      taskId: task.id,
+      success: task.status === 'done',
+      outputFiles: task.outputFiles,
+      outputSummary: task.outputSummary ?? '',
+      inputTokens: task.cost.inputTokens,
+      outputTokens: task.cost.outputTokens,
+      durationMs: task.cost.durationMs,
+      artifactIds: task.outputFiles
+        .filter((path) => path.startsWith('artifact:') && path.length > 'artifact:'.length)
+        .map((path) => path.slice('artifact:'.length)),
+      error: task.status === 'done'
+        ? undefined
+        : task.error ?? `任务状态为 ${task.status}`,
+    };
+  }
+
+  private async runManagedCliTask(
+    task: Task,
+    agent: AgentConfig,
+    projectDir: string,
+    channel: string,
+    binding: RepositoryBinding,
+    executionAttempt: number,
+    ownsClaim: boolean,
+    opts: AgentRuntimeOptions,
+  ): Promise<TaskRunResult> {
+    if (!agent.cliTool || !agent.cliModel) {
+      throw new Error(`Agent '${agent.id}' 未配置 CLI 工具或模型`);
+    }
+    const cliTool = new CustomToolRepo().getByName(agent.cliTool);
+    if (!cliTool || cliTool.type !== 'cli' || !cliTool.enabled) {
+      throw new Error(`CLI '${agent.cliTool}' 不存在或不可用`);
+    }
+    const persistedTask = this.taskRepo.get(task.id);
+    if (!persistedTask || persistedTask.projectId !== task.projectId) {
+      throw new Error(`任务“${task.id}”不存在或项目不匹配`);
+    }
+    const project = new ProjectRepo().get(task.projectId);
+    if (!project) throw new Error(`项目“${task.projectId}”不存在`);
+    let workflowNodeId: string | undefined;
+    let verificationCommands: StartExecutionInput['verificationCommands'];
+    if (opts.managerTask) {
+      if (project.metadata.mode !== 'manager') {
+        throw new Error('主理人任务执行上下文与项目模式不匹配');
+      }
+      verificationCommands = [];
+    } else {
+      if (!persistedTask.workflowNodeId) {
+        throw new Error('受管 CLI 任务缺少工作流节点');
+      }
+      const snapshot = project.metadata.workflowSnapshot;
+      if (
+        typeof snapshot !== 'object'
+        || snapshot === null
+        || !Array.isArray(Reflect.get(snapshot, 'nodes'))
+      ) {
+        throw new Error('受管 CLI 任务缺少持久化工作流配置');
+      }
+      const node = (Reflect.get(snapshot, 'nodes') as unknown[]).find((item) => (
+        typeof item === 'object'
+        && item !== null
+        && Reflect.get(item, 'id') === persistedTask.workflowNodeId
+        && Reflect.get(item, 'type') === 'stage'
+      ));
+      if (!node) {
+        throw new Error(`受管 CLI 任务找不到工作流节点“${persistedTask.workflowNodeId}”`);
+      }
+      const normalizedVerificationCommands = normalizeVerificationCommands(
+        Reflect.get(node, 'verificationCommands'),
+      );
+      if (!normalizedVerificationCommands) {
+        throw new Error(`工作流节点“${persistedTask.workflowNodeId}”未配置验证命令`);
+      }
+      verificationCommands = normalizedVerificationCommands;
+      workflowNodeId = persistedTask.workflowNodeId;
+    }
+
+    const execution = this.executionDependencies(projectDir);
+    const inspected = await execution.repositoryManager.inspectRepository(
+      binding.repositoryRoot,
+    );
+    if (
+      inspected.root !== binding.repositoryRoot
+      || inspected.identity !== binding.repositoryIdentity
+    ) {
+      throw new Error('项目 Git 仓库绑定已变化');
+    }
+    const input: StartExecutionInput = {
+      projectId: persistedTask.projectId,
+      workflowNodeId,
+      task: persistedTask,
+      agent,
+      executorId: cliTool.id,
+      idempotencyKey: `task:${persistedTask.id}:attempt:${executionAttempt}`,
+      baseCommit: inspected.head,
+      prompt: persistedTask.prompt,
+      verificationCommands,
+    };
+    const startedAt = Date.now();
+    const run = await execution.executionService.start(input);
+    return this.projectManagedRun(
+      persistedTask,
+      agent,
+      channel,
+      run,
+      execution,
+      verificationCommands.length,
+      executionAttempt,
+      ownsClaim,
+      startedAt,
+      opts,
+    );
+  }
+
+  private async projectManagedRun(
+    task: Task,
+    agent: AgentConfig,
+    channel: string,
+    run: ExecutionRun,
+    execution: AgentRuntimeExecutionDependencies,
+    verificationCommandCount: number,
+    executionAttempt: number,
+    ownsClaim: boolean,
+    observedAt: number,
+    opts: AgentRuntimeOptions,
+  ): Promise<TaskRunResult> {
+    let artifacts = execution.artifacts
+      .listByExecutionRunAndProject(task.projectId, run.id)
+      .filter((artifact) => (
+        artifact.type === 'git_diff' || artifact.type === 'test_report'
+      ));
+    const success = run.status === 'completed';
+    if (
+      ownsClaim
+      && !success
+      && !artifacts.some((artifact) => artifact.type === 'test_report')
+    ) {
+      const failureSummary = run.error ?? `受管执行状态为 ${run.status}`;
+      const failureReport = await execution.artifacts.writeJson({
+        projectId: task.projectId,
+        executionRunId: run.id,
+        type: 'test_report',
+        fileName: 'test-report.json',
+        value: {
+          status: 'failed',
+          failureSummary,
+        },
+        metadata: {
+          taskId: task.id,
+          status: 'failed',
+          failureSummary,
+          verificationCommandCount,
+        },
+      });
+      artifacts = [...artifacts, failureReport];
+    }
+    const outputSummary = this.managedArtifactSummary(artifacts);
+    const result: TaskRunResult = {
+      taskId: task.id,
+      success,
+      outputFiles: artifacts.map((artifact) => `artifact:${artifact.id}`),
+      outputSummary,
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: Math.max(0, (run.completedAt ?? Date.now()) - (run.startedAt ?? observedAt)),
+      executionRunId: run.id,
+      artifactIds: artifacts.map((artifact) => artifact.id),
+      error: success ? undefined : run.error ?? `受管执行状态为 ${run.status}`,
+    };
+    const finalized = this.taskRepo.recordResult(task.id, {
+      outputFiles: result.outputFiles,
+      outputSummary: result.outputSummary,
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: result.durationMs,
+      error: result.error,
+    }, executionAttempt);
+    if (finalized) {
+      if (!opts.suppressProjectMessages) {
+        this.messageRepo.create({
+          id: randomUUID(),
+          taskId: task.id,
+          projectId: task.projectId,
+          channel,
+          fromId: agent.id,
+          fromName: agent.name ?? agent.id,
+          fromRole: `${agent.department} · ${agent.role}`,
+          content: success
+            ? `✅ 受管执行完成\n\n${outputSummary}`
+            : `❌ 受管执行失败: ${result.error}`,
+          type: 'system',
+          mentions: [],
+        });
+      }
+      this.statusRepo.setStatus(agent.id, 'idle');
+      this.emit({ type: 'done', taskId: task.id, result });
+    }
+    return result;
+  }
+
+  private executionDependencies(projectDir: string): AgentRuntimeExecutionDependencies {
+    if (this.managedExecution) return this.managedExecution;
+    const bindings = new RepositoryBindingRepo();
+    const runs = new ExecutionRunRepo();
+    const repositoryManager = new RepositoryManager({
+      dataDir: dirname(getDBPath()),
+      bindings,
+      runs,
+    });
+    const permissionPolicy = new PermissionPolicy();
+    const approvalBroker = new ApprovalBroker({ runs });
+    const recorder = new ExecutionRecorder();
+    const artifacts = new ArtifactStore({
+      companyRoot: this.resolveCompanyRoot(projectDir),
+    });
+    const gitGuard = new GitGuard({ artifacts, recorder });
+    const executionService = new ExecutionService({
+      runs,
+      bindings,
+      repositoryManager,
+      permissionPolicy,
+      approvalBroker,
+      recorder,
+      artifacts,
+      gitGuard,
+      createExecutor: ({ executorId, worktreePath }) => new CliHarnessExecutor({
+        executorId,
+        managedWorktreePath: worktreePath,
+        recorder,
+        approvalBroker,
+      }),
+    });
+    this.managedExecution = {
+      executionService,
+      repositoryManager,
+      artifacts,
+      repositoryBindings: bindings,
+    };
+    return this.managedExecution;
+  }
+
+  private toolPermission(
+    toolName: string,
+    input: Record<string, unknown>,
+    allowLegacyRegisteredTool: boolean,
+  ): ExecutionPermission {
+    try {
+      return classifyToolPermission(toolName, input);
+    } catch (error) {
+      const customTool = new CustomToolRepo().getByName(toolName);
+      if (customTool?.type === 'http') {
+        return parseExecutionPermission(`connector.invoke:${customTool.id}`);
+      }
+      if (customTool?.type === 'prompt') return 'workspace.read';
+      if (customTool?.type === 'cli') {
+        throw new Error(`CLI 工具“${toolName}”只能通过受管 Executor 执行`);
+      }
+      if (allowLegacyRegisteredTool) return 'workspace.read';
+      throw error;
+    }
+  }
+
+  private managedArtifactSummary(artifacts: Deliverable[]): string {
+    if (artifacts.length === 0) return '受管执行完成（无代码变更 Artifact）';
+    return artifacts.slice(0, 8).map((artifact) => {
+      if (artifact.type === 'git_diff') {
+        return `【代码变更】\nArtifact: git_diff\nID: ${artifact.id}\n文件: ${artifact.path.slice(0, 300)}\n摘要: 文件数: ${artifactCount(artifact.metadata.changedFileCount)}，新增: ${artifactCount(artifact.metadata.additions)}，删除: ${artifactCount(artifact.metadata.deletions)}`;
+      }
+      const failed = artifact.metadata.status === 'failed';
+      const failureSummary = typeof artifact.metadata.failureSummary === 'string'
+        && artifact.metadata.failureSummary.trim() !== ''
+        ? artifact.metadata.failureSummary.slice(0, 300)
+        : '未提供';
+      return `【测试报告】\nArtifact: test_report\nID: ${artifact.id}\n文件: ${artifact.path.slice(0, 300)}\n状态: ${failed ? '失败' : '通过'}${failed ? `\n失败摘要: ${failureSummary}` : ''}`;
+    }).join('\n\n').slice(0, 4_000);
   }
 
   private resolveCompanyRoot(projectDir: string): string {

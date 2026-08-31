@@ -26,7 +26,7 @@ class ControlledProvider implements LLMProvider {
   readonly type = 'openai' as const;
   readonly pending: PendingCall[] = [];
 
-  chat(request: ChatRequest): Promise<ChatResponse> {
+  private enqueue(request: ChatRequest): Promise<ChatResponse> {
     const systemPrompt = request.messages[0]?.content;
     assert.equal(typeof systemPrompt, 'string');
     return new Promise((resolve) => {
@@ -34,8 +34,14 @@ class ControlledProvider implements LLMProvider {
     });
   }
 
-  async *stream(_request: ChatRequest): AsyncIterable<StreamChunk> {
-    throw new Error('测试不应调用流式接口');
+  chat(request: ChatRequest): Promise<ChatResponse> {
+    return this.enqueue(request);
+  }
+
+  async *stream(request: ChatRequest): AsyncIterable<StreamChunk> {
+    const response = await this.enqueue(request);
+    if (response.text) yield { type: 'text', text: response.text };
+    yield { type: 'done', response };
   }
 
   resolve(fragment: string, text: string): void {
@@ -142,6 +148,19 @@ async function settle(): Promise<void> {
   }
 }
 
+async function waitForPending(
+  provider: ControlledProvider,
+  fragment: string,
+  timeoutMs = 1_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (provider.pending.some((call) => call.systemPrompt.includes(fragment))) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`等待包含 '${fragment}' 的待处理调用超时`);
+}
+
 function waitForSocketEvent(
   socket: WebSocket,
   predicate: (event: Record<string, unknown>) => boolean,
@@ -184,6 +203,8 @@ test('PUT Agent 使目标 generation 失效并用新配置重跑，其他 Agent 
     const conversationB = await createDirect(server.app, 'agent-b');
     await sendMessage(server.app, conversationA, '问题-A');
     await sendMessage(server.app, conversationB, '问题-B');
+    await waitForPending(provider, '旧配置-A');
+    await waitForPending(provider, '稳定配置-B');
 
     const update = await server.app.inject({
       method: 'PUT',
@@ -225,6 +246,8 @@ test('DELETE Agent 使目标 processing failed 且旧结果不落库，其他 Ag
     const conversationB = await createDirect(server.app, 'agent-b');
     await sendMessage(server.app, conversationA, '删除前问题-A');
     await sendMessage(server.app, conversationB, '删除时问题-B');
+    await waitForPending(provider, '旧配置-A');
+    await waitForPending(provider, '稳定配置-B');
 
     const remove = await server.app.inject({
       method: 'DELETE',
@@ -287,7 +310,7 @@ test('DELETE conversation 清理生产 Runtime，旧 in-flight 不落库不发�
     await waitForSocketEvent(socket, (event) => event.type === 'connected');
     const conversationId = await createDirect(server.app, 'agent-a');
     await sendMessage(server.app, conversationId, '删除会话前的问题');
-    assert.equal(provider.pending.length, 1);
+    await waitForPending(provider, '旧配置-A');
 
       const deletedEvent = waitForSocketEvent(
       socket,
@@ -329,6 +352,7 @@ test('PUT 禁用 Agent 使目标 processing failed 且旧结果不落库', async
   try {
     const conversation = await createDirect(server.app, 'agent-a');
     await sendMessage(server.app, conversation, '禁用前问题');
+    await waitForPending(provider, '旧配置-A');
 
     const disable = await server.app.inject({
       method: 'PUT',

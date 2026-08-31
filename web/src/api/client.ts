@@ -1,11 +1,18 @@
 import { apiUrl } from '../runtime/runtimeConfig';
+import {
+  parseApprovalMutationResponse,
+  parseExecutionDetailResponse,
+  parseExecutionEventsResponse,
+  parseExecutionListResponse,
+  parseExecutionMutationResponse,
+} from '../features/execution/executionDtos';
 
 // 简化的 API client
 
 export interface CompanyInfo {
   name: string;
   boss: string;
-  providers: Array<{ id: string; type: string; model: string; endpoint?: string }>;
+  providers: Array<{ id: string; displayName?: string; type: string; model: string; endpoint?: string }>;
   agents: Agent[];
   departments?: Array<{ id: string; name: string; description?: string; head: string; teams?: string[] }>;
 }
@@ -40,6 +47,190 @@ export interface Project {
   metadata: Record<string, unknown>;
 }
 
+export interface RepositoryBinding {
+  id: string;
+  projectId: string;
+  repositoryRoot: string;
+  repositoryIdentity: string;
+  branch: string | null;
+  head: string;
+  dirty: boolean;
+  lockedByExecutions: boolean;
+  executionCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ExecutionPermission =
+  | 'workspace.read'
+  | 'workspace.write'
+  | 'workspace.delete'
+  | 'workspace.readOutside'
+  | 'workspace.writeOutside'
+  | 'workspace.sensitiveRead'
+  | 'command.verify'
+  | 'command.general'
+  | 'command.installDependencies'
+  | 'command.longRunning'
+  | 'command.systemMutation'
+  | 'git.inspect'
+  | 'git.commitManagedBranch'
+  | 'git.modifyCurrentBranch'
+  | 'git.destructive'
+  | 'git.historyRewrite'
+  | 'git.remoteWrite'
+  | 'git.remoteConfig'
+  | 'git.merge'
+  | 'network.harness'
+  | 'network.general'
+  | `connector.invoke:${string}`
+  | `connector.publish:${string}`;
+
+export type PermissionDecision = 'allow' | 'ask' | 'deny';
+export type EnforcementLevel = 'enforced' | 'delegated' | 'audited';
+
+export interface ExecutionCapability {
+  enforcement: EnforcementLevel;
+  supportsAsk: boolean;
+}
+
+export interface UnavailableConnector {
+  id: string;
+  name: string;
+}
+
+export interface ExecutionPermissionSettings {
+  enabled: boolean;
+  permissions: Record<string, PermissionDecision>;
+  availablePermissions: string[];
+  capabilities: Record<string, ExecutionCapability>;
+  unavailableConnectors: UnavailableConnector[];
+}
+
+export interface ExecutionRun {
+  id: string;
+  projectId: string;
+  workflowNodeId?: string;
+  agentId: string;
+  executorId: string;
+  baseCommit: string;
+  managedBranch: string;
+  status:
+    | 'created'
+    | 'preparing'
+    | 'running'
+    | 'awaiting_approval'
+    | 'verifying'
+    | 'committing'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'security_blocked';
+  reviewStatus: 'pending' | 'accepted' | 'rework' | 'discarded';
+  cleanupStatus: 'pending' | 'running' | 'completed' | 'failed';
+  startedAt?: number;
+  completedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  executionRunId: string;
+  workflowNodeId?: string;
+  agentId: string;
+  executorId: string;
+  scope: { type: 'run'; id: string };
+  permission: ExecutionPermission;
+  operation: Record<string, unknown>;
+  enforcement: EnforcementLevel;
+  status: 'pending' | 'resolved' | 'expired' | 'cancelled';
+  decision?: PermissionDecision;
+  expiresAt: number;
+  resolvedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ExecutionRunRealtime = Pick<
+  ExecutionRun,
+  | 'id'
+  | 'projectId'
+  | 'workflowNodeId'
+  | 'agentId'
+  | 'executorId'
+  | 'baseCommit'
+  | 'managedBranch'
+  | 'status'
+  | 'reviewStatus'
+  | 'cleanupStatus'
+  | 'startedAt'
+  | 'completedAt'
+  | 'createdAt'
+  | 'updatedAt'
+>;
+
+export type ApprovalRequestRealtime = ApprovalRequest;
+
+export type ExecutionSocketEvent =
+  | {
+      type: 'execution_updated';
+      run: ExecutionRunRealtime;
+    }
+  | {
+      type: 'execution_event';
+      projectId: string;
+      runId: string;
+      event: ExecutionEvent;
+    }
+  | {
+      type: 'approval_requested';
+      projectId: string;
+      approval: ApprovalRequestRealtime;
+    };
+
+export interface ExecutionEvent {
+  id: string;
+  executionRunId: string;
+  sequence: number;
+  type:
+    | 'started'
+    | 'status'
+    | 'log'
+    | 'command'
+    | 'permission_requested'
+    | 'permission_resolved'
+    | 'verification'
+    | 'artifact'
+    | 'security';
+  payload: Record<string, unknown>;
+  truncated: boolean;
+  createdAt: number;
+}
+
+export interface ExecutionArtifact {
+  id: string;
+  type:
+    | 'git_diff'
+    | 'git_commit'
+    | 'changed_files'
+    | 'test_report'
+    | 'execution_log'
+    | 'prd'
+    | 'design'
+    | 'code'
+    | 'test'
+    | 'doc'
+    | 'video'
+    | 'audio'
+    | 'image'
+    | 'other';
+  fileName: string;
+  size?: number;
+  sha?: string;
+  metadata: Record<string, unknown>;
+}
+
 export interface Task {
   id: string;
   projectId: string;
@@ -65,7 +256,12 @@ export interface WorkflowNodeOutputInput {
   sourceName: string;
   outputText: string;
   outputFileRefs: string[];
+  outputArtifactIds: string[];
 }
+
+export type WorkflowNodeControlResult =
+  | { type: 'condition'; matched: boolean }
+  | { type: 'loop'; action: 'continue' | 'end' };
 
 export interface WorkflowNodeOutput {
   id: string;
@@ -79,27 +275,11 @@ export interface WorkflowNodeOutput {
   outputText: string;
   outputTaskIds: string[];
   outputFileRefs: string[];
+  outputArtifactIds: string[];
+  controlResult?: WorkflowNodeControlResult;
   error?: string;
   createdAt: number;
   completedAt?: number;
-}
-
-export interface WorkflowTaskTemplate {
-  phase: string;
-  department: string;
-  assigneeHint: string;
-  title: string;
-  promptTemplate: string;
-  dependsOn: string[];
-  parallel?: boolean;
-  guided?: WorkflowTaskTemplateGuidedConfig;
-}
-
-export interface WorkflowTaskTemplateGuidedConfig {
-  taskType: 'frontend' | 'backend' | 'design' | 'test' | 'review' | 'custom';
-  deliverables: string[];
-  acceptanceCriteria: string[];
-  promptMode?: 'generated' | 'custom';
 }
 
 export type WorkflowCondition = {
@@ -133,12 +313,29 @@ export type WorkflowNode =
       agentId: string;
       inputNodeIds: string[];
       prompt: string;
+        verificationCommands?: Array<{
+          command: string;
+          args: string[];
+          timeoutMs: number;
+        }>;
     })
   | (WorkflowNodeBase & {
       type: 'condition';
       name?: string;
       description?: string;
       inputNodeIds?: string[];
+      conditionExitCount?: number;
+      conditions?: WorkflowCondition[];
+    })
+  | (WorkflowNodeBase & {
+      type: 'parallel_split';
+      name?: string;
+      description?: string;
+    })
+  | (WorkflowNodeBase & {
+      type: 'parallel_join';
+      name?: string;
+      description?: string;
     })
   | (WorkflowNodeBase & {
       type: 'loop_start';
@@ -161,11 +358,17 @@ type WorkflowEdgeBase = {
   source: string;
   target: string;
   label?: string;
+  sourceHandle?: string;
+  targetHandle?: string;
 };
 
 export type WorkflowEdge =
   | (WorkflowEdgeBase & { type: 'default' })
-  | (WorkflowEdgeBase & { type: 'condition'; condition: WorkflowCondition })
+  | (WorkflowEdgeBase & {
+      type: 'condition';
+      condition: WorkflowCondition;
+      conditionIndex?: number;
+    })
   | (WorkflowEdgeBase & { type: 'loop_back' });
 
 export interface WorkflowGraph {
@@ -178,10 +381,7 @@ export interface WorkflowDefinition {
   id: string;
   name: string;
   description?: string;
-  stages: string[];
-  templates: Record<string, WorkflowTaskTemplate[]>;
   graph: WorkflowGraph;
-  legacyCompatible: boolean;
   builtIn?: boolean;
   createdAt?: number;
   updatedAt?: number;
@@ -238,6 +438,7 @@ export interface Conversation {
   schedulerMode: 'none' | 'llm' | 'agent';
   schedulerLlm?: string;
   schedulerAgentId?: string;
+  schedulerPrompt?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -259,6 +460,7 @@ export interface ConversationMessage {
   senderType: ConversationSenderType;
   content: string;
   mentions: string[];
+  attachments?: Array<{ name: string; size: number; mimeType?: string; contentBase64: string }>;
   protectionBoundary?: 'discussion_limit_resume';
   createdAt: number;
 }
@@ -280,6 +482,15 @@ export type ConversationSocketEvent =
       message: ConversationMessage;
     }
   | {
+      type: 'conversation_message_delta';
+      conversationId: string;
+      messageId: string;
+      senderId: string;
+      delta: string;
+      content: string;
+      createdAt: number;
+    }
+  | {
       type: 'conversation_state';
       conversationId: string;
       agentId: string;
@@ -289,10 +500,14 @@ export type ConversationSocketEvent =
   | {
       type: 'conversation_updated';
       conversationId: string;
-      }
-    | {
-        type: 'conversation_deleted';
-        conversationId: string;
+    }
+  | {
+      type: 'conversation_history_changed';
+      conversationId: string;
+    }
+  | {
+      type: 'conversation_deleted';
+      conversationId: string;
     };
 
 export interface CreateConversationInput {
@@ -306,6 +521,7 @@ export interface CreateConversationInput {
   schedulerMode?: 'none' | 'llm' | 'agent';
   schedulerLlm?: string;
   schedulerAgentId?: string;
+  schedulerPrompt?: string;
 }
 
 export interface UpdateConversationProfileInput {
@@ -388,6 +604,10 @@ function projectPath(id: string): string {
   return `/projects/${encodeURIComponent(id)}`;
 }
 
+function executionPath(runId: string): string {
+  return `/executions/${encodeURIComponent(runId)}`;
+}
+
 export const api = {
   company: () => http('GET', '/company') as Promise<CompanyInfo>,
   conversations: () =>
@@ -432,8 +652,31 @@ export const api = {
       `${conversationPath(id)}/messages${suffix}`,
     ) as Promise<ConversationMessage[]>;
   },
-  sendConversationMessage: (id: string, content: string) =>
-    http('POST', `${conversationPath(id)}/messages`, { content }) as Promise<ConversationMessage>,
+  sendConversationMessage: (
+    id: string,
+    content: string,
+    attachments?: Array<{ name: string; size: number; mimeType?: string; contentBase64: string }>,
+  ) =>
+    http('POST', `${conversationPath(id)}/messages`, {
+      content,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    }) as Promise<ConversationMessage>,
+  rollbackConversationMessage: (id: string, messageId: string) =>
+    http(
+      'DELETE',
+      `${conversationPath(id)}/messages/${encodeURIComponent(messageId)}/rollback`,
+    ) as Promise<{
+      rolledBackMessage: ConversationMessage;
+      messages: ConversationMessage[];
+    }>,
+  regenerateConversationMessage: (id: string, messageId: string) =>
+    http(
+      'POST',
+      `${conversationPath(id)}/messages/${encodeURIComponent(messageId)}/regenerate`,
+    ) as Promise<{
+      messages: ConversationMessage[];
+      triggerSequence: number;
+    }>,
   pauseConversation: (id: string) =>
     http('POST', `${conversationPath(id)}/pause`) as Promise<Conversation>,
   resumeConversation: (id: string) =>
@@ -456,6 +699,68 @@ export const api = {
       messages: Message[];
       workflowNodeOutputs: WorkflowNodeOutput[];
     }>,
+  repository: (projectId: string) =>
+    http('GET', `${projectPath(projectId)}/repository`) as Promise<{
+      repository: RepositoryBinding | null;
+    }>,
+  bindRepository: (projectId: string, input: { path: string }) =>
+    http('PUT', `${projectPath(projectId)}/repository`, input) as Promise<{
+      repository: RepositoryBinding;
+    }>,
+  unbindRepository: (projectId: string) =>
+    http('DELETE', `${projectPath(projectId)}/repository`) as Promise<{
+      ok: true;
+    }>,
+  executionPermissions: (projectId: string) =>
+    http(
+      'GET',
+      `${projectPath(projectId)}/execution-permissions`,
+    ) as Promise<ExecutionPermissionSettings>,
+  updateExecutionPermissions: (
+    projectId: string,
+    permissions: Partial<Record<ExecutionPermission, PermissionDecision>>,
+  ) =>
+    http('PUT', `${projectPath(projectId)}/execution-permissions`, {
+      permissions,
+    }) as Promise<ExecutionPermissionSettings>,
+  executions: (projectId: string) =>
+    http('GET', `${projectPath(projectId)}/executions`)
+      .then(parseExecutionListResponse),
+  execution: (runId: string) =>
+    http('GET', executionPath(runId))
+      .then(parseExecutionDetailResponse),
+  executionEvents: (
+    runId: string,
+    options: { afterSequence?: number; limit?: number } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (options.afterSequence !== undefined) {
+      query.set('afterSequence', String(options.afterSequence));
+    }
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return http('GET', `${executionPath(runId)}/events${suffix}`)
+      .then(parseExecutionEventsResponse);
+  },
+  cancelExecution: (runId: string) =>
+    http('POST', `${executionPath(runId)}/cancel`, {})
+      .then(parseExecutionMutationResponse),
+  discardExecution: (runId: string) =>
+    http('POST', `${executionPath(runId)}/discard`, {})
+      .then(parseExecutionMutationResponse),
+  reviewExecution: (runId: string, decision: 'accept' | 'rework') =>
+    http('POST', `${executionPath(runId)}/review`, { decision })
+      .then(parseExecutionMutationResponse),
+  resolveApproval: (
+    runId: string,
+    approvalId: string,
+    decision: 'allow' | 'deny',
+  ) =>
+    http(
+      'POST',
+      `${executionPath(runId)}/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      { decision },
+    ).then(parseApprovalMutationResponse),
   createProject: (data: {
     title: string;
     description?: string;
@@ -463,8 +768,10 @@ export const api = {
     projectDir?: string;     // 球球 review 2026-08-16:本地文件夹路径(白名单:home 或 tmp)
     /** 球球 review 2026-08-16:选 agent 不是选 model — agent 用自己配的 llm */
     agentId?: string;
-    mode?: 'creative' | 'solo';
-      workflowId?: string;
+    /** 主理人模式使用独立字段，避免与 SOLO owner 混淆。 */
+    managerAgentId?: string;
+    mode?: 'creative' | 'solo' | 'manager';
+    workflowId?: string;
     llmId?: string;          // (deprecated) — 改用 agentId
     initialTasks?: any[];
     /**
@@ -507,7 +814,7 @@ export const api = {
     }>,
     tick: (id: string) => http('POST', `${projectPath(id)}/tick`) as Promise<Project>,
     say: (id: string, content: string, options?: {
-      attachments?: Array<{ name: string; size: number; contentBase64: string }>;
+      attachments?: Array<{ name: string; size: number; mimeType?: string; contentBase64: string }>;
     }) =>
       http('POST', `${projectPath(id)}/say`, {
         content,
@@ -521,23 +828,44 @@ export const api = {
   }>>,
   providers: () =>
     http('GET', '/providers') as Promise<{
-      providers: Array<{ id: string; type: string; model: string; source: string; enabled: boolean }>;
+      providers: Array<{
+        id: string;
+        displayName?: string;
+        type: string;
+        model: string;
+        source: string;
+        enabled: boolean;
+        endpoint?: string;
+        apiKey?: string;
+        maxTokens?: number;
+        temperature?: number;
+      }>;
     }>,
   // 球球 review HIGH:LLMSettings / AgentsView 之前直接 fetch 不 catch res.ok,
   // 后端 400 时前端以为成功。这里走 http() helper,失败必 throw。
   // 球球 review 2026-08-15:apiKey 改成可选 — 编辑现有 provider 时不填就不传,
   // server 端 { ...existing, ...body } 会保留原 key。
   upsertProvider: (data: {
-    id: string;
+    id?: string;
+    displayName?: string;
     type: 'anthropic' | 'openai';
     apiKey?: string;
     endpoint?: string;
-    path?: string;
     model: string;
     maxTokens?: number;
     temperature?: number;
     enabled?: boolean;
   }) => http('POST', '/providers', data),
+  updateProvider: (id: string, data: {
+    displayName?: string;
+    type?: 'anthropic' | 'openai';
+    apiKey?: string;
+    endpoint?: string;
+    model?: string;
+    maxTokens?: number;
+    temperature?: number;
+    enabled?: boolean;
+  }) => http('PUT', `/providers/${id}`, data),
   deleteProvider: (id: string) => http('DELETE', `/providers/${id}`),
   testProvider: (id: string) =>
     http('POST', `/providers/${id}/test`, {}) as Promise<{
@@ -646,6 +974,8 @@ export const api = {
   // ─── Agents / Departments / Templates (Web → 设置 → 部门 / 职员) ───
   // 球球 review HIGH:AgentsView handleDeleteAgent 之前 fetch 不 check res.ok,
   // 失败也 toast "已删除"。改走 http() helper 统一 throw/return。
+  createAgent: (data: any) => http('POST', '/agents', data),
+  updateAgent: (id: string, data: any) => http('PUT', `/agents/${encodeURIComponent(id)}`, data),
   upsertAgent: (data: any) => http('POST', '/agents', data),
   deleteAgent: (id: string) =>
     http('DELETE', `/agents/${id}`) as Promise<{ ok: boolean }>,

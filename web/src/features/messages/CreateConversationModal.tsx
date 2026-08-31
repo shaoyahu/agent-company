@@ -16,6 +16,7 @@ export type CreateConversationDraft =
       agentIds: string[];
       schedulerMode: 'llm';
       schedulerLlm: string;
+      schedulerPrompt?: string;
     }
   | {
       kind: 'group';
@@ -29,7 +30,7 @@ interface CreateConversationModalProps {
   open: boolean;
   kind: ConversationKind;
   agents: Agent[];
-  providers: Array<{ id: string; type: string; model: string }>;
+  providers: Array<{ id: string; displayName?: string; type: string; model: string }>;
   submitting: boolean;
   onClose(): void;
   onSubmit(draft: CreateConversationDraft): void;
@@ -49,6 +50,7 @@ export function CreateConversationModal({
   const [schedulerMode, setSchedulerMode] = useState<'llm' | 'agent'>('llm');
   const [schedulerLlm, setSchedulerLlm] = useState('');
   const [schedulerAgentId, setSchedulerAgentId] = useState('');
+  const [schedulerPrompt, setSchedulerPrompt] = useState('');
   const [error, setError] = useState<string | null>(null);
   const availableAgents = useMemo(() => filterEnabledAgents(agents), [agents]);
 
@@ -59,8 +61,12 @@ export function CreateConversationModal({
     setSchedulerMode(providers.length > 0 ? 'llm' : 'agent');
     setSchedulerLlm(providers[0]?.id ?? '');
     setSchedulerAgentId(availableAgents[0]?.id ?? '');
+    setSchedulerPrompt('');
     setError(null);
-  }, [availableAgents, kind, open, providers]);
+    // 仅在打开弹窗或切换聊天类型时初始化。agents/providers 在父级刷新时可能是新数组；
+    // 若把它们作为依赖，用户输入标题或勾选成员后会立即被重置。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind, open]);
 
   const toggleAgent = (agentId: string) => {
     setError(null);
@@ -97,6 +103,7 @@ export function CreateConversationModal({
         agentIds,
         schedulerMode,
         schedulerLlm,
+        ...(schedulerPrompt.trim() ? { schedulerPrompt: schedulerPrompt.trim() } : {}),
       });
       return;
     }
@@ -208,19 +215,36 @@ export function CreateConversationModal({
               </Button>
             </div>
             {schedulerMode === 'llm' ? (
-              <Select
-                value={schedulerLlm}
-                onChange={(value) => {
-                  setSchedulerLlm(value);
-                  setError(null);
-                }}
-                options={providers.map((provider) => ({
-                  value: provider.id,
-                  label: `${provider.id} · ${provider.model}`,
-                }))}
-                placeholder="选择调度器 LLM"
-                disabled={submitting}
-              />
+              <>
+                <Select
+                  value={schedulerLlm}
+                  onChange={(value) => {
+                    setSchedulerLlm(value);
+                    setError(null);
+                  }}
+                  options={providers.map((provider) => ({
+                    value: provider.id,
+                    label: `${provider.displayName || provider.id} · ${provider.model}`,
+                  }))}
+                  placeholder="选择调度器 LLM"
+                  disabled={submitting}
+                />
+                <label className="messages-field-label">
+                  调度器提示词
+                  <textarea
+                    className="messages-scheduler-prompt"
+                    value={schedulerPrompt}
+                    onChange={(event) => {
+                      setSchedulerPrompt(event.target.value);
+                      setError(null);
+                    }}
+                    placeholder="可选。说明调度器应如何判断是否继续群聊。"
+                    disabled={submitting}
+                    maxLength={12000}
+                    rows={4}
+                  />
+                </label>
+              </>
             ) : (
               <Select
                 value={schedulerAgentId}

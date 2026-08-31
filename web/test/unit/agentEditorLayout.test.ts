@@ -57,6 +57,18 @@ test('Agent 角色说明部长就是部门负责人', () => {
   assert.match(source, /部长（部门负责人）/);
 });
 
+test('Agent 编辑器与详情统一使用岗位说明并保持输入框紧凑', () => {
+  assert.match(
+    source,
+    /<Textarea[\s\S]{0,120}label="岗位说明"[\s\S]{0,160}hint="高优先级持久约束，用于明确角色边界、职责和工作方式"[\s\S]{0,240}value=\{a\.systemPrompt\}[\s\S]{0,160}rows=\{5\}/,
+  );
+  assert.match(source, /\/\/ 岗位说明/);
+  assert.match(source, /systemPrompt:\s*t\.systemPrompt/);
+  assert.match(source, /onChange=\{e => setA\(\{ \.\.\.a, systemPrompt: e\.target\.value \}\)\}/);
+  assert.doesNotMatch(source, /label="System Prompt"/);
+  assert.doesNotMatch(source, /\/\/ System Prompt/);
+});
+
 test('Agent 测试结果使用 MarkdownText 渲染 LLM markdown 输出', () => {
   assert.match(source, /MarkdownText/);
   assert.match(source, /className="agent-test-markdown"/);

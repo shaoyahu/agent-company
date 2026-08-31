@@ -45,6 +45,7 @@ export class ConfigService {
       agents: this.agents(),
       llm_providers: this.llmProviders().map((p) => ({
         id: p.id,
+        displayName: p.displayName,
         type: p.type,
         apiKey: p.apiKey,
         endpoint: p.endpoint,

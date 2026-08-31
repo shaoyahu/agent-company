@@ -1,7 +1,11 @@
+import type { VerificationCommand } from '../execution/gitGuard.js';
+
 export type WorkflowNodeType =
   | 'start'
   | 'stage'
   | 'condition'
+  | 'parallel_split'
+  | 'parallel_join'
   | 'loop_start'
   | 'loop_end'
   | 'end';
@@ -29,13 +33,26 @@ export type WorkflowNode =
       agentId: string;
       inputNodeIds: string[];
       prompt: string;
+      verificationCommands?: VerificationCommand[];
     })
   | (WorkflowNodeBase & {
       type: 'condition';
       name: string;
       description: string;
       inputNodeIds: string[];
+        conditionExitCount?: number;
+        conditions?: LlmCondition[];
     })
+    | (WorkflowNodeBase & {
+        type: 'parallel_split';
+        name: string;
+        description: string;
+      })
+    | (WorkflowNodeBase & {
+        type: 'parallel_join';
+        name: string;
+        description: string;
+      })
   | (WorkflowNodeBase & {
       type: 'loop_start';
       loopId: string;
@@ -60,6 +77,8 @@ interface WorkflowEdgeBase {
   source: string;
   target: string;
   label?: string;
+  sourceHandle?: string;
+  targetHandle?: string;
 }
 
 export type WorkflowEdge =
@@ -67,6 +86,7 @@ export type WorkflowEdge =
   | (WorkflowEdgeBase & {
       type: 'condition';
       condition: LlmCondition;
+      conditionIndex?: number;
     })
   | (WorkflowEdgeBase & { type: 'loop_back' });
 

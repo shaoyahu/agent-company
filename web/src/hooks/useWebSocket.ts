@@ -16,19 +16,25 @@ export function useWebSocket() {
     let reconnectTimer: number | undefined;
 
     const connect = () => {
+      if (stopped) return;
       const ws = new WebSocket(wsUrl('/ws'));
       wsRef.current = ws;
       ws.onopen = () => {
+        if (stopped || wsRef.current !== ws) return;
         setConnected(true);
         setConnectionGeneration((current) => current + 1);
       };
       ws.onclose = () => {
+        if (stopped || wsRef.current !== ws) return;
+        wsRef.current = null;
         setConnected(false);
-        if (!stopped) {
-          reconnectTimer = window.setTimeout(connect, 1_000);
-        }
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = undefined;
+          connect();
+        }, 1_000);
       };
       ws.onmessage = (event) => {
+        if (stopped || wsRef.current !== ws) return;
         const parsed = parseWebSocketData(event.data);
         if (parsed) setLastEvent(parsed);
       };
@@ -40,7 +46,9 @@ export function useWebSocket() {
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
       }
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
     };
   }, []);
 

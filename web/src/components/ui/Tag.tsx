@@ -11,6 +11,7 @@ interface TagProps {
   mono?: boolean;
   title?: string;
   style?: React.CSSProperties;
+  className?: string;
 }
 
 const toneStyles: Record<TagTone, { bg: string; fg: string; border: string }> = {
@@ -34,12 +35,18 @@ export function getTagToneStyle(tone: string) {
   return (toneStyles as Record<string, (typeof toneStyles)[keyof typeof toneStyles]>)[tone] ?? toneStyles.neutral;
 }
 
-export function Tag({ children, tone = 'neutral', size = 'sm', uppercase, dot, mono, title, style }: TagProps) {
+export function Tag({ children, tone = 'neutral', size = 'sm', uppercase, dot, mono, title, style, className }: TagProps) {
   // 防御:未知 tone 兜底 neutral
   const t = getTagToneStyle(tone);
   return (
     <span
       title={title}
+      className={[
+        'ui-tag',
+        `ui-tag--${tone}`,
+        `ui-tag--${size}`,
+        className,
+      ].filter(Boolean).join(' ')}
       style={{
         display: 'inline-flex',
         alignItems: 'center',

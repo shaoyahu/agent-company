@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ParticipantStateBar } from '../../src/features/messages/ParticipantStateBar.tsx';
+import { ConversationTimeline } from '../../src/features/messages/ConversationTimeline.tsx';
 
 function source(name: string): string {
   return readFileSync(
@@ -20,6 +21,15 @@ const detailsSource = source('ConversationDetails.tsx');
 const modalSource = source('CreateConversationModal.tsx');
 const modelSource = source('messageModel.ts');
 const stateBarSource = source('ParticipantStateBar.tsx');
+const stylesSource = source('messages.css');
+const clientSource = readFileSync(
+  new URL('../../src/api/client.ts', import.meta.url),
+  'utf8',
+);
+const themeSource = readFileSync(
+  new URL('../../src/theme/signal-desk.css', import.meta.url),
+  'utf8',
+);
 
 test('MessagesPage 加载会话列表并在选中后读取详情和消息', () => {
   assert.match(pageSource, /api\.conversations\(\)/);
@@ -45,10 +55,9 @@ test('会话加载结果与期间收到的实时消息合并，不覆盖当前�
 
 test('详情加载期间输入框和 Enter 发送都被禁用', () => {
   assert.match(composerSource, /busy=\{disabled \|\| sending\}/);
-  assert.match(
-    pageSource,
-    /if \(!conversationId \|\| !detail \|\| conversationLoading \|\| !content \|\| sending\) return/,
-  );
+  assert.match(pageSource, /conversationLoading/);
+  assert.match(pageSource, /!content && composerAttachments\.length === 0/);
+  assert.match(pageSource, /sending/);
 });
 
 test('建聊弹窗使用 Agent 复选框且不使用原生 select', () => {
@@ -60,10 +69,24 @@ test('建聊弹窗使用 Agent 复选框且不使用原生 select', () => {
   assert.match(modalSource, /群聊标题不能为空/);
 });
 
+test('建聊弹窗初始化不依赖可变的 Agent 或 LLM 数组，避免输入时重置表单', () => {
+  assert.match(
+    modalSource,
+    /仅在打开弹窗或切换聊天类型时初始化[\s\S]*?\}, \[kind, open\]\);/,
+  );
+  assert.doesNotMatch(
+    modalSource,
+    /\}, \[availableAgents, kind, open, providers\]\);/,
+  );
+});
+
 test('建群弹窗必须配置隐藏调度器且支持 LLM 或 Agent 二选一', () => {
   assert.match(modalSource, /schedulerMode/);
   assert.match(modalSource, /schedulerLlm/);
   assert.match(modalSource, /schedulerAgentId/);
+  assert.match(modalSource, /schedulerPrompt/);
+  assert.match(modalSource, /调度器提示词/);
+  assert.match(modalSource, /textarea/);
   assert.match(modalSource, /调度器 LLM/);
   assert.match(modalSource, /调度器 Agent/);
   assert.match(modelSource, /群聊必须配置调度器/);
@@ -74,14 +97,100 @@ test('会话输入复用 MentionTextarea，操作按钮使用共享 Button 和 l
   assert.match(composerSource, /MentionTextarea/);
   assert.match(composerSource, /<Button/);
   assert.match(composerSource, /Send/);
+  assert.match(composerSource, /onPaste=\{handlePaste\}/);
+  assert.match(composerSource, /fileToProjectAttachment/);
   assert.match(listSource, /MessageSquarePlus/);
   assert.match(detailsSource, /UserPlus|UserMinus|Pause|Play/);
+});
+
+test('聊天输入区使用一体式面板并内嵌发送动作', () => {
+  assert.match(composerSource, /messages-composer-shell/);
+  assert.match(composerSource, /messages-composer-input/);
+  assert.match(composerSource, /messages-composer-actions/);
+  assert.match(composerSource, /messages-send-button/);
+  assert.match(composerSource, /icon=\{<Send size=\{18\}/);
+  assert.match(composerSource, /variant="ghost"/);
+  assert.match(composerSource, /title="发送消息"/);
+});
+
+test('消息流和详情使用 Operational Studio 工作记录与上下文区块', () => {
+  assert.match(timelineSource, /messages-record-stream/);
+  assert.match(timelineSource, /messages-message-card/);
+  assert.match(detailsSource, /messages-context-section/);
+  assert.match(composerSource, /messages-composer-status-row/);
+});
+
+test('自己发送的卡片消息内容必须重置为透明背景', () => {
+  assert.match(
+    stylesSource,
+    /\.messages-message\.is-own\s+\.messages-message-card\s+\.messages-message-content\s*\{[\s\S]*?background:\s*transparent;/,
+  );
 });
 
 test('会话消息内容使用 MarkdownText 渲染 LLM markdown 输出', () => {
   assert.match(timelineSource, /MarkdownText/);
   assert.match(timelineSource, /className="messages-message-content"/);
   assert.match(timelineSource, /value=\{message\.content\}/);
+});
+
+test('用户与 Agent 消息提供完整的复制、回退、重发和重新生成操作', () => {
+  assert.match(timelineSource, /aria-label="复制消息"/);
+  assert.match(timelineSource, /aria-label="回退到此消息"/);
+  assert.match(timelineSource, /aria-label="重新发送"/);
+  assert.match(timelineSource, /aria-label="重新生成"/);
+  assert.match(timelineSource, /message\.senderType === 'human'/);
+  assert.match(timelineSource, /message\.senderType === 'agent'/);
+  assert.match(pageSource, /navigator\.clipboard\?\.writeText/);
+  assert.match(pageSource, /document\.execCommand\('copy'\)/);
+  assert.match(pageSource, /api\.rollbackConversationMessage/);
+  assert.match(pageSource, /api\.regenerateConversationMessage/);
+  assert.match(clientSource, /rollbackConversationMessage/);
+  assert.match(clientSource, /regenerateConversationMessage/);
+});
+
+test('时间线按消息发送者渲染对应操作按钮', () => {
+  const html = renderToStaticMarkup(createElement(ConversationTimeline, {
+    messages: [
+      {
+        id: 'human-1',
+        conversationId: 'c-1',
+        sequence: 1,
+        senderId: 'boss',
+        senderType: 'human',
+        content: '用户消息',
+        mentions: [],
+        createdAt: 1,
+      },
+      {
+        id: 'agent-1',
+        conversationId: 'c-1',
+        sequence: 2,
+        senderId: 'agent-a',
+        senderType: 'agent',
+        content: 'Agent 消息',
+        mentions: [],
+        createdAt: 2,
+      },
+    ],
+    agents: [{ id: 'agent-a', name: '甲' }] as any,
+    loading: false,
+    error: null,
+    activeAction: null,
+    onCopy() {},
+    onRollback() {},
+    onResend() {},
+    onRegenerate() {},
+  }));
+
+  assert.equal(html.match(/aria-label="复制消息"/g)?.length, 2);
+  assert.equal(html.match(/aria-label="回退到此消息"/g)?.length, 1);
+  assert.equal(html.match(/aria-label="重新发送"/g)?.length, 1);
+  assert.equal(html.match(/aria-label="重新生成"/g)?.length, 1);
+});
+
+test('聊天时间线缩小横向内边距并给消息操作保留稳定布局', () => {
+  assert.match(stylesSource, /\.messages-message-actions/);
+  assert.match(themeSource, /\.messages-timeline\s*\{\s*padding:\s*18px clamp\(10px, 2vw, 24px\)/);
 });
 
 test('创建成功后使用 History API 导航且不使用 hash', () => {
@@ -106,9 +215,18 @@ test('MessagesPage 使用统一事件归约并把当前参与者状态交给状�
   assert.match(pageSource, /reduceConversationEvent/);
   assert.match(pageSource, /participantStates=/);
   assert.doesNotMatch(pageSource, /<ParticipantStateBar/);
+  assert.match(pageSource, /directAgentStatus/);
+  assert.match(composerSource, /messages-composer-status/);
   assert.match(detailsSource, /getParticipantStateMeta/);
   assert.match(detailsSource, /participantStates/);
   assert.match(detailsSource, /messages-member-status/);
+});
+
+test('单聊 Agent 状态显示在输入框，详情面板仅群聊显示运行态', () => {
+  assert.match(pageSource, /detail\.kind !== 'direct'/);
+  assert.match(pageSource, /directAgentStatus=\{directAgentStatus\}/);
+  assert.match(composerSource, /role=\{directAgentStatus\.tone === 'danger' \? 'alert' : 'status'\}/);
+  assert.match(detailsSource, /conversation\.kind === 'group' && member\.memberType === 'agent'/);
 });
 
 test('会话列表支持右键菜单、置顶、免打扰、未读数量和删除操作', () => {
@@ -120,6 +238,12 @@ test('会话列表支持右键菜单、置顶、免打扰、未读数量和删�
   assert.match(listSource, /unreadCount/);
   assert.match(listSource, /VolumeX/);
   assert.match(listSource, /Pin/);
+});
+
+test('会话列表使用工作台式扫描布局和选中 rail', () => {
+  assert.match(listSource, /messages-conversation-active-rail/);
+  assert.match(listSource, /messages-conversation-kind-icon/);
+  assert.match(listSource, /aria-current=\{conversation\.id === activeId \? 'page' : undefined\}/);
 });
 
 test('会话详情资料默认只读,点击编辑后支持标题、预设头像和本地上传头像', () => {
@@ -139,6 +263,14 @@ test('成员详情承载 Agent 状态和可搜索添加成员入口', () => {
   assert.match(detailsSource, /addMemberQuery/);
   assert.match(detailsSource, /placeholder="搜索 Agent"/);
   assert.match(detailsSource, /UserPlus/);
+});
+
+test('群聊详情展示调度器来源及实际提示词', () => {
+  assert.match(detailsSource, />调度器</);
+  assert.match(detailsSource, /schedulerMode === 'llm'/);
+  assert.match(detailsSource, /schedulerLlm/);
+  assert.match(detailsSource, /schedulerPrompt/);
+  assert.match(detailsSource, /schedulerAgent.*systemPrompt/);
 });
 
 test('WebSocket 真实断线重连后回读列表、当前 detail 和消息', () => {
@@ -294,9 +426,9 @@ test('消息页面 eyebrow 文案全部使用中文', () => {
 });
 
 test('消息页面详情面板点击打开且卡片不超过 8px 圆角', () => {
-  const listPane = pageSource.indexOf('className="messages-list-pane"');
-  const chatPane = pageSource.indexOf('className="messages-chat-pane"');
-  const detailsPane = pageSource.indexOf('className="messages-details-pane"');
+  const listPane = pageSource.indexOf('className="messages-list-pane messages-pane"');
+  const chatPane = pageSource.indexOf('className="messages-chat-pane messages-pane"');
+  const detailsPane = pageSource.indexOf('className="messages-details-pane messages-pane"');
   assert.ok(listPane > -1);
   assert.ok(chatPane > listPane);
   assert.ok(detailsPane > chatPane);

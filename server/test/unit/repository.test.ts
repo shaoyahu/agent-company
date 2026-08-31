@@ -155,6 +155,61 @@ test('ProjectRepo metadata 序列化为 JSON 再反序列化', () => {
   assert.deepEqual(got2.metadata, { tags: ['a', 'b'], count: 3 });
 });
 
+test('ProjectRepo.updateMetadata 原子替换 metadata 并返回更新后的项目', () => {
+  const repo = new ProjectRepo();
+  const updated = repo.updateMetadata('p1', {
+    mode: 'manager',
+    managerAgentId: 'manager',
+    managerRuntime: {
+      status: 'idle',
+      revision: 1,
+      pendingUserInput: false,
+    },
+  });
+
+  assert.deepEqual(updated.metadata, {
+    mode: 'manager',
+    managerAgentId: 'manager',
+    managerRuntime: {
+      status: 'idle',
+      revision: 1,
+      pendingUserInput: false,
+    },
+  });
+  assert.deepEqual(repo.get('p1')!.metadata, updated.metadata);
+});
+
+test('ProjectRepo.updateMetadata 在项目不存在时抛错', () => {
+  const repo = new ProjectRepo();
+  assert.throws(
+    () => repo.updateMetadata('missing', {}),
+    /项目“missing”不存在/,
+  );
+});
+
+test('各仓储拒绝损坏或类型不符的 JSON 列', () => {
+  const db = getDB();
+  const projectRepo = new ProjectRepo();
+  const taskRepo = new TaskRepo();
+  const deliverableRepo = new DeliverableRepo();
+  const messageRepo = new MessageRepo();
+
+  db.prepare(`UPDATE projects SET metadata = ? WHERE id = ?`).run('[1]', 'p1');
+  assert.throws(() => projectRepo.get('p1'), /项目 metadata 必须是对象/);
+
+  taskRepo.create(makeTask());
+  db.prepare(`UPDATE tasks SET input_files = ? WHERE id = ?`).run('{', 't1');
+  assert.throws(() => taskRepo.get('t1'), /任务 inputFiles JSON 解析失败/);
+
+  deliverableRepo.create(makeDeliverable());
+  db.prepare(`UPDATE deliverables SET metadata = ? WHERE id = ?`).run('[]', 'd1');
+  assert.throws(() => deliverableRepo.listByProject('p1'), /交付物 metadata 必须是对象/);
+
+  messageRepo.create(makeMessage());
+  db.prepare(`UPDATE messages SET mentions = ? WHERE id = ?`).run('["boss", 1]', 'm1');
+  assert.throws(() => messageRepo.listByProject('p1'), /消息 mentions 必须是字符串数组/);
+});
+
 test('ProjectRepo.delete 删除项目记录和关联数据但不删除项目目录文件', () => {
   const projectDir = mkdtempSync(join(tmpdir(), 'repo-delete-project-'));
   const markerPath = join(projectDir, '留存文件.txt');
@@ -378,9 +433,10 @@ test('TaskRepo.recordResult 有错时 status=failed + 存 error', () => {
 test('TaskRepo.incrementAttempts 累加', () => {
   const repo = new TaskRepo();
   repo.create(makeTask());
-  repo.incrementAttempts('t1');
-  repo.incrementAttempts('t1');
-  repo.incrementAttempts('t1');
+  assert.equal(repo.incrementAttempts('t1', 0), true);
+  assert.equal(repo.incrementAttempts('t1', 0), false);
+  assert.equal(repo.incrementAttempts('t1', 1), true);
+  assert.equal(repo.incrementAttempts('t1', 2), true);
   const got = repo.get('t1')!;
   assert.equal(got.attempts, 3);
 });
@@ -433,6 +489,42 @@ test('MessageRepo.listByProject 限制 limit', () => {
   }
   const list = repo.listByProject('p1', 2);
   assert.equal(list.length, 2);
+});
+
+test('MessageRepo 相同 createdAt 时按 rowid 稳定排序并返回最新发送者消息', () => {
+  const repo = new MessageRepo();
+  repo.create(makeMessage({ id: 'same-time-old', content: '旧消息' }));
+  repo.create(makeMessage({ id: 'same-time-new', content: '新消息' }));
+  getDB().prepare(
+    `UPDATE messages SET created_at = ? WHERE id IN (?, ?)`,
+  ).run(123_456, 'same-time-old', 'same-time-new');
+
+  assert.deepEqual(
+    repo.listByProject('p1').map(message => message.id),
+    ['same-time-old', 'same-time-new'],
+  );
+  assert.equal(
+    repo.latestByProjectAndSender('p1', 'boss')?.id,
+    'same-time-new',
+  );
+});
+
+test('MessageRepo.latestByProjectAndSender 安全处理 hostile sender', () => {
+  const repo = new MessageRepo();
+  repo.create(makeMessage());
+  for (const sender of [
+    undefined,
+    null,
+    '',
+    '   ',
+    '__proto__',
+    'constructor',
+  ]) {
+    assert.equal(
+      repo.latestByProjectAndSender('p1', sender as string),
+      undefined,
+    );
+  }
 });
 
 test('MessageRepo.listByChannel 过滤 channel', () => {

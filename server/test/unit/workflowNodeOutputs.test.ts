@@ -31,6 +31,7 @@ test('节点输出可创建、完成并按轮次读取', () => {
   assert.deepEqual(completed.controlResult, { type: 'condition', matched: true });
   assert.equal(repo.findLatestCompleted('project-1', 'stage-a', 0)?.outputText, '设计完成');
   assert.equal(repo.findLatestCompleted('project-1', 'stage-a', 1), null);
+  assert.equal(repo.findLatestCompletedAnyIteration('project-1', 'stage-a')?.outputText, '设计完成');
 });
 
 test('重复创建同一运行记录不覆盖输入，失败记录不可作为成功输出读取', () => {

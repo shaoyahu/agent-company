@@ -13,9 +13,11 @@ interface AppShellProps {
   providerCount: number;
   navigation: NavigationModel;
   sidebarCollapsed: boolean;
+  mobileMode: boolean;
   mobileNavOpen: boolean;
   onToggleSidebar: () => void;
   onCloseMobileNav: () => void;
+  onOpenMobileNav: () => void;
   onOpenCommand: () => void;
   onRefresh: () => void;
   children: ReactNode;
@@ -29,9 +31,11 @@ export function AppShell({
   providerCount,
   navigation,
   sidebarCollapsed,
+  mobileMode,
   mobileNavOpen,
   onToggleSidebar,
   onCloseMobileNav,
+  onOpenMobileNav,
   onOpenCommand,
   onRefresh,
   children,
@@ -41,26 +45,34 @@ export function AppShell({
 
   return (
     <div className="app-shell" data-sidebar-collapsed={sidebarCollapsed}>
+      <a className="app-skip-link" href="#app-content">
+        跳到主要内容
+      </a>
       <AppSidebar
         companyName={companyName}
         model={navigation}
         activeId={activeId}
         activeProjectId={activeProjectId}
         collapsed={sidebarCollapsed}
+        mobileMode={mobileMode}
         mobileOpen={mobileNavOpen}
         onToggleCollapse={onToggleSidebar}
         onCloseMobile={onCloseMobileNav}
       />
-      <main className="app-main">
+      <main className="app-main" inert={mobileNavOpen ? true : undefined}>
         <AppTopbar
           route={route}
           connected={connected}
           agentCount={agentCount}
           providerCount={providerCount}
+          mobileNavOpen={mobileNavOpen}
+          onOpenMobileNav={onOpenMobileNav}
           onOpenCommand={onOpenCommand}
           onRefresh={onRefresh}
         />
-        <div className="app-content" data-view={route.view}>{children}</div>
+        <div className="app-shell__workbench" id="app-content" tabIndex={-1}>
+          <div className="app-content" data-view={route.view}>{children}</div>
+        </div>
       </main>
     </div>
   );

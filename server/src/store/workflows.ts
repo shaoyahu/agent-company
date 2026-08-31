@@ -9,10 +9,9 @@ type WorkflowInput = Pick<WorkflowDefinition, 'id' | 'name' | 'description'> & {
   graph: WorkflowGraph;
 };
 
-type LegacyProjection = {
+type LegacyFields = {
   stages: string[];
   templates: Record<string, WorkflowTaskTemplate[]>;
-  legacyCompatible: boolean;
 };
 
 function parseLegacyJson(value: unknown, field: 'stages' | 'templates', workflowId: string): unknown {
@@ -30,7 +29,7 @@ function parseLegacyFields(
   stagesValue: unknown,
   templatesValue: unknown,
   workflowId: string,
-): Pick<LegacyProjection, 'stages' | 'templates'> {
+): LegacyFields {
   const stages = parseLegacyJson(stagesValue, 'stages', workflowId);
   if (!Array.isArray(stages)) {
     throw new Error(`流程“${workflowId}”的旧 stages 数据损坏：必须是数组`);
@@ -57,81 +56,6 @@ function assertWorkflow(input: WorkflowInput): void {
   validateWorkflowGraph(input.graph);
 }
 
-function incompatibleLegacyProjection(): LegacyProjection {
-  return {
-    stages: [],
-    templates: {},
-    legacyCompatible: false,
-  };
-}
-
-function graphToLegacyFields(graph: WorkflowGraph): LegacyProjection {
-  if (
-    graph.nodes.some((node) => (
-      node.type !== 'start' &&
-      node.type !== 'stage' &&
-      node.type !== 'end'
-    )) ||
-    graph.edges.some((edge) => edge.type !== 'default')
-  ) {
-    return incompatibleLegacyProjection();
-  }
-
-  const start = graph.nodes.find((node) => node.type === 'start');
-  if (!start) return incompatibleLegacyProjection();
-
-  const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
-  const outgoingBySource = new Map<string, typeof graph.edges>();
-  for (const edge of graph.edges) {
-    const outgoing = outgoingBySource.get(edge.source) ?? [];
-    outgoing.push(edge);
-    outgoingBySource.set(edge.source, outgoing);
-  }
-
-  const stages: string[] = [];
-  const templates: Record<string, WorkflowTaskTemplate[]> = {};
-  const stageNames = new Set<string>();
-  const visited = new Set<string>();
-  let current: WorkflowGraph['nodes'][number] = start;
-
-  while (current.type !== 'end') {
-    if (visited.has(current.id)) return incompatibleLegacyProjection();
-    visited.add(current.id);
-    if (current.type === 'stage') {
-      if (stageNames.has(current.stage)) return incompatibleLegacyProjection();
-      stageNames.add(current.stage);
-      stages.push(current.stage);
-      Object.defineProperty(templates, current.stage, {
-        value: [],
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-    }
-
-    const outgoing = outgoingBySource.get(current.id) ?? [];
-    if (outgoing.length !== 1) return incompatibleLegacyProjection();
-    const next = nodesById.get(outgoing[0]!.target);
-    if (!next) return incompatibleLegacyProjection();
-    current = next;
-  }
-
-  if (visited.has(current.id)) return incompatibleLegacyProjection();
-  visited.add(current.id);
-  if (
-    (outgoingBySource.get(current.id) ?? []).length !== 0 ||
-    visited.size !== graph.nodes.length
-  ) {
-    return incompatibleLegacyProjection();
-  }
-
-  return {
-    stages,
-    templates,
-    legacyCompatible: true,
-  };
-}
-
 function parseGraph(value: string, workflowId: string): WorkflowGraph {
   let graph: unknown;
   try {
@@ -147,15 +71,15 @@ export class WorkflowRepo {
 
   constructor() {
     this.db = getDB();
+    this.initializeDefaultWorkflow();
   }
 
   list(): WorkflowDefinition[] {
     const rows = this.db.prepare(`SELECT * FROM workflows ORDER BY updated_at DESC`).all() as any[];
-    return [DEFAULT_WORKFLOW, ...rows.map((r) => this.fromRow(r))];
+    return rows.map((r) => this.fromRow(r));
   }
 
   get(id: string): WorkflowDefinition | null {
-    if (id === DEFAULT_WORKFLOW.id) return DEFAULT_WORKFLOW;
     const row = this.db.prepare(`SELECT * FROM workflows WHERE id = ?`).get(id) as any;
     return row ? this.fromRow(row) : null;
   }
@@ -166,30 +90,29 @@ export class WorkflowRepo {
       `SELECT created_at FROM workflows WHERE id = ?`,
     ).get(input.id) as { created_at: number } | undefined;
     const now = Date.now();
-    const legacy = graphToLegacyFields(input.graph);
     const workflow: WorkflowDefinition = {
       ...input,
-      ...legacy,
       builtIn: false,
       createdAt: existing?.created_at ?? now,
       updatedAt: now,
     };
     this.db.prepare(
-      `INSERT INTO workflows (id, name, description, stages, templates, graph, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO workflows (id, name, description, stages, templates, graph, built_in, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          name = excluded.name,
          description = excluded.description,
          stages = excluded.stages,
          templates = excluded.templates,
          graph = excluded.graph,
+         built_in = 0,
          updated_at = excluded.updated_at`,
     ).run(
       workflow.id,
       workflow.name,
       workflow.description ?? null,
-      JSON.stringify(workflow.stages),
-      JSON.stringify(workflow.templates),
+      '[]',
+      '{}',
       JSON.stringify(workflow.graph),
       workflow.createdAt,
       workflow.updatedAt,
@@ -198,9 +121,52 @@ export class WorkflowRepo {
   }
 
   delete(id: string): boolean {
-    if (id === DEFAULT_WORKFLOW.id) throw new Error('内置流程不能删除');
     const result = this.db.prepare(`DELETE FROM workflows WHERE id = ?`).run(id);
     return result.changes > 0;
+  }
+
+  restoreDefaultWorkflow(): WorkflowDefinition {
+    const workflow = DEFAULT_WORKFLOW;
+    const now = Date.now();
+    this.db.prepare(
+      `INSERT INTO workflows (id, name, description, stages, templates, graph, built_in, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         description = excluded.description,
+         stages = excluded.stages,
+         templates = excluded.templates,
+         graph = excluded.graph,
+         built_in = 1,
+         updated_at = excluded.updated_at`,
+    ).run(
+      workflow.id,
+      workflow.name,
+      workflow.description ?? null,
+      '[]',
+      '{}',
+      JSON.stringify(workflow.graph),
+      now,
+      now,
+    );
+    this.db.prepare(
+      `INSERT INTO system_state (key, value) VALUES ('default_workflow_initialized', '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run();
+    return this.get(workflow.id) ?? {
+      ...workflow,
+      builtIn: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  private initializeDefaultWorkflow(): void {
+    const state = this.db.prepare(
+      `SELECT value FROM system_state WHERE key = 'default_workflow_initialized'`,
+    ).get() as { value: string } | undefined;
+    if (state?.value === '1') return;
+    this.restoreDefaultWorkflow();
   }
 
   private fromRow(row: any): WorkflowDefinition {
@@ -214,22 +180,18 @@ export class WorkflowRepo {
     }
 
     let graph: WorkflowGraph;
-    let legacy: LegacyProjection;
     if (usesLegacyFields) {
       const fields = parseLegacyFields(row.stages, row.templates, workflowId);
       graph = linearWorkflowToGraph(fields.stages, fields.templates);
-      legacy = { ...fields, legacyCompatible: true };
     } else {
       graph = parseGraph(row.graph, workflowId);
-      legacy = graphToLegacyFields(graph);
     }
     return {
       id: row.id,
       name: row.name,
       description: row.description ?? undefined,
-      ...legacy,
       graph,
-      builtIn: false,
+      builtIn: row.built_in === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

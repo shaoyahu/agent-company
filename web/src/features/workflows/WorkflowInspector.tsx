@@ -9,15 +9,12 @@ import { NodeInputSelector } from './NodeInputSelector';
 type LlmCondition = Extract<WorkflowCondition, { type: 'llm_judgment' }>;
 
 export type SelectedWorkflowElement = { kind: 'node'; id: string } | { kind: 'edge'; id: string };
-export interface WorkflowProviderOption { id: string; model?: string; }
 export interface WorkflowAgentOption { id: string; name: string; role: string; }
 
 interface WorkflowInspectorProps {
   graph: WorkflowGraph;
   selectedElement: SelectedWorkflowElement;
-  providers?: WorkflowProviderOption[];
   agents?: WorkflowAgentOption[];
-  providerLabel: (providerId: string, providers?: WorkflowProviderOption[]) => string;
   onChange: (graph: WorkflowGraph) => void;
   onClose: () => void;
   onDelete: (selected: SelectedWorkflowElement) => void;
@@ -90,31 +87,46 @@ function ConditionNodeFields({ node, graph, agents, onGraphChange }: {
 }) {
   const outgoing = graph.edges.filter(edge => edge.source === node.id);
   const conditional = outgoing.filter((edge): edge is Extract<WorkflowEdge, { type: 'condition' }> => edge.type === 'condition');
+  const conditionExitCount = Math.max(node.conditionExitCount ?? 0, node.conditions?.length ?? 0, conditional.length);
+  const conditions = Array.from({ length: conditionExitCount }, (_, index) => (
+    node.conditions?.[index]
+    ?? conditional.find(edge => (edge.conditionIndex ?? conditional.indexOf(edge) + 1) === index + 1)?.condition
+    ?? newLlmCondition()
+  ));
   const updateNode = (inputNodeIds: string[]) => onGraphChange({ ...graph, nodes: graph.nodes.map(item => item.id === node.id ? { ...node, inputNodeIds } : item) });
-  const updateEdge = (next: Extract<WorkflowEdge, { type: 'condition' }>) => onGraphChange({ ...graph, edges: graph.edges.map(edge => edge.id === next.id ? next : edge) });
+  const updateCondition = (index: number, next: LlmCondition) => onGraphChange({
+    ...graph,
+    nodes: graph.nodes.map(item => item.id === node.id
+      ? { ...node, conditionExitCount, conditions: conditions.map((condition, conditionIndex) => conditionIndex === index ? next : condition) }
+      : item),
+    edges: graph.edges.map(edge => (
+      edge.source === node.id
+      && edge.type === 'condition'
+      && (edge.conditionIndex ?? conditional.indexOf(edge) + 1) === index + 1
+        ? { ...edge, condition: next }
+        : edge
+    )),
+  });
   const addCondition = () => {
-    if (conditional.length >= 5) return;
-    const suffix = conditional.length + 1;
-    const targetId = `${node.id}-condition-end-${suffix}`;
-    const edgeId = `${node.id}-condition-${suffix}`;
-    if (graph.nodes.some(item => item.id === targetId) || graph.edges.some(item => item.id === edgeId)) return;
+    if (conditionExitCount >= 5) return;
     onGraphChange({
       ...graph,
-      nodes: [...graph.nodes, {
-        id: targetId, type: 'end', name: `条件 ${suffix} 结束`,
-        position: { x: (node.position?.x ?? 0) + 300, y: (node.position?.y ?? 0) + suffix * 110 },
-      }],
-      edges: [...graph.edges, {
-        id: edgeId, source: node.id, target: targetId, type: 'condition', condition: newLlmCondition(),
-      }],
+      nodes: graph.nodes.map(item => item.id === node.id
+        ? {
+            ...node,
+            conditionExitCount: conditionExitCount + 1,
+            conditions: [...conditions, newLlmCondition()],
+          }
+        : item),
     });
   };
   return <>
     <NodeInputSelector graph={graph} nodeId={node.id} selectedIds={node.inputNodeIds ?? []} onChange={updateNode} />
-    <div className="workflow-inspector__section-title"><span>条件出口</span><Button type="button" size="sm" variant="ghost" icon={<Plus size={13} />} disabled={conditional.length >= 5} onClick={addCondition}>添加</Button></div>
-    {conditional.map((edge, index) => <div className="workflow-template" key={edge.id}>
+    <div className="workflow-inspector__section-title"><span>条件出口</span><Button type="button" size="sm" variant="ghost" icon={<Plus size={13} />} disabled={conditionExitCount >= 5} onClick={addCondition}>添加</Button></div>
+    {conditions.map((condition, index) => <div className="workflow-template" key={`condition-${index + 1}`}>
       <div className="workflow-template__header">条件 {index + 1}</div>
-      <ConditionConfig condition={edge.condition as LlmCondition} agents={agents} graph={graph} nodeId={node.id} allowedInputIds={node.inputNodeIds ?? []} onChange={condition => updateEdge({ ...edge, condition })} />
+      <ConditionConfig condition={condition} agents={agents} graph={graph} nodeId={node.id} allowedInputIds={node.inputNodeIds ?? []} onChange={next => updateCondition(index, next)} />
+      <div className="workflow-inspector__empty">{conditional.find(edge => (edge.conditionIndex ?? conditional.indexOf(edge) + 1) === index + 1)?.target ?? '尚未连接，请从条件出口拖线'}</div>
     </div>)}
     <div className="workflow-template"><div className="workflow-template__header">默认出口</div><div className="workflow-inspector__empty">{outgoing.find(edge => edge.type === 'default')?.target ?? '尚未连接'}</div></div>
   </>;

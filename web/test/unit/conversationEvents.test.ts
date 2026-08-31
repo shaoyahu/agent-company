@@ -88,6 +88,13 @@ test('parseWebSocketData 安全解析统一 ConversationSocketEvent', () => {
     conversationId: 'c-1',
   });
   assert.deepEqual(parseWebSocketData({
+    type: 'conversation_history_changed',
+    conversationId: 'c-1',
+  }), {
+    type: 'conversation_history_changed',
+    conversationId: 'c-1',
+  });
+  assert.deepEqual(parseWebSocketData({
     type: 'provider_deleted',
     id: 'minimax',
   }), {

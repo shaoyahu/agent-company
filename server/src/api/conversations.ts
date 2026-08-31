@@ -8,6 +8,7 @@ import type {
 import { extractMentionIds } from '../orchestrator/message-bus.js';
 import type { ConversationRepo } from '../store/conversations.js';
 import type { AgentConfig } from '../types/company.js';
+import { prepareProjectAttachments } from './projectAttachments.js';
 
 const BLOCKED_IDS = new Set(['__proto__', 'constructor']);
 
@@ -25,7 +26,8 @@ export interface ConversationRouteDeps {
   resumeAgent(conversationId: string, agentId: string): void;
   removeConversation(conversationId: string): void;
   onConversationUpdated(conversationId: string): void;
-    onConversationDeleted(conversationId: string): void;
+  onConversationHistoryChanged(conversationId: string): void;
+  onConversationDeleted(conversationId: string): void;
 }
 
 interface ConversationDetail extends Conversation {
@@ -64,7 +66,7 @@ function requireSchedulerInput(
   deps: ConversationRouteDeps,
   body: Record<string, unknown>,
   kind: 'direct' | 'group',
-): Pick<CreateConversationInput, 'schedulerMode' | 'schedulerLlm' | 'schedulerAgentId'> {
+): Pick<CreateConversationInput, 'schedulerMode' | 'schedulerLlm' | 'schedulerAgentId' | 'schedulerPrompt'> {
   if (kind === 'direct') {
     return { schedulerMode: 'none' };
   }
@@ -77,12 +79,21 @@ function requireSchedulerInput(
     if (body.schedulerAgentId !== undefined) {
       throw new Error('LLM 调度器不能配置调度器 Agent');
     }
-    return { schedulerMode: 'llm', schedulerLlm };
+    if (body.schedulerPrompt !== undefined && typeof body.schedulerPrompt !== 'string') {
+      throw new Error('调度器提示词必须是字符串');
+    }
+    return {
+      schedulerMode: 'llm',
+      schedulerLlm,
+      ...(typeof body.schedulerPrompt === 'string'
+        ? { schedulerPrompt: body.schedulerPrompt }
+        : {}),
+    };
   }
 
   const scheduler = requireAgent(deps, body.schedulerAgentId);
-  if (body.schedulerLlm !== undefined) {
-    throw new Error('Agent 调度器不能配置调度器 LLM');
+  if (body.schedulerLlm !== undefined || body.schedulerPrompt !== undefined) {
+    throw new Error('Agent 调度器不能配置调度器 LLM 或提示词');
   }
   return { schedulerMode: 'agent', schedulerAgentId: scheduler.id };
 }
@@ -115,6 +126,14 @@ function requireMemberParams(params: unknown): { id: string; agentId: string } {
   return {
     id: requireSafeId(record.id, '会话 id'),
     agentId: requireSafeId(record.agentId, 'Agent id'),
+  };
+}
+
+function requireMessageParams(params: unknown): { id: string; messageId: string } {
+  const record = requireRecord(params, '路径参数');
+  return {
+    id: requireSafeId(record.id, '会话 id'),
+    messageId: requireSafeId(record.messageId, '消息 id'),
   };
 }
 
@@ -156,7 +175,9 @@ function readMessage(
 
 function sendError(reply: FastifyReply, error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
-  const status = message === '会话不存在' || message === 'Agent 成员不存在' ? 404 : 400;
+  const status = ['会话不存在', 'Agent 成员不存在', '消息不存在'].includes(message)
+    ? 404
+    : 400;
   return reply.code(status).send({ error: message || '请求无效' });
 }
 
@@ -371,6 +392,34 @@ export function registerConversationRoutes(
     }
   });
 
+  app.delete('/api/conversations/:id/messages/:messageId/rollback', async (request, reply) => {
+    try {
+      const { id, messageId } = requireMessageParams(request.params);
+      const result = deps.repo.rollbackHumanMessage(id, messageId);
+      deps.removeConversation(id);
+      deps.onConversationHistoryChanged(id);
+      return result;
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post('/api/conversations/:id/messages/:messageId/regenerate', async (request, reply) => {
+    try {
+      const { id, messageId } = requireMessageParams(request.params);
+      const result = deps.repo.regenerateAgentMessage(id, messageId);
+      deps.removeConversation(id);
+      deps.onConversationHistoryChanged(id);
+      deps.notifyMessage(id);
+      return {
+        messages: result.messages,
+        triggerSequence: result.triggerMessage.sequence,
+      };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
   app.post('/api/conversations/:id/messages', async (request, reply) => {
     try {
       const id = requireConversationId(request.params);
@@ -378,7 +427,9 @@ export function registerConversationRoutes(
       if (Object.hasOwn(body, 'senderId') || Object.hasOwn(body, 'senderType')) {
         throw new Error('客户端不能指定消息发送者');
       }
-      if (typeof body.content !== 'string' || !body.content.trim()) {
+      const attachments = prepareProjectAttachments(body.attachments);
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (!content && attachments.length === 0) {
         throw new Error('消息内容不能为空');
       }
       const enabledMemberIds = new Set(
@@ -392,19 +443,26 @@ export function registerConversationRoutes(
           .filter(agentEnabled)
           .map((agent) => agent.id),
       );
-      const mentions = extractMentionIds(body.content).filter(
+      const messageContent = content || '请查看图片';
+      const mentions = extractMentionIds(messageContent).filter(
         (agentId) => enabledMemberIds.has(agentId) && enabledAgentIds.has(agentId),
       );
-      const committed = deps.repo.appendHumanMessageAndResumeLimit({
+      const committed = deps.repo.appendHumanMessageAndResumeAutomaticPause({
         conversationId: id,
         senderId: 'boss',
         senderType: 'human',
-        content: body.content,
+        content: messageContent,
         mentions,
+        attachments: attachments.map((attachment) => ({
+          name: attachment.name,
+          size: attachment.size,
+          ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+          contentBase64: attachment.contentBase64,
+        })),
       });
       const message = readMessage(deps, id, committed.message.id);
       deps.onMessage(message);
-      if (committed.resumedFromLimit) {
+      if (committed.resumedFromAutomaticPause) {
         deps.onConversationUpdated(id);
         deps.resumeConversation(id);
       } else {

@@ -12,9 +12,9 @@ test('ThemePicker 渲染三套中文主题', () => {
     }),
   );
 
-  assert.match(html, /专业控制台/);
-  assert.match(html, /明亮工作台/);
-  assert.match(html, /深色终端/);
+  assert.match(html, /信号工厂/);
+  assert.match(html, /账本工作台/);
+  assert.match(html, /夜间指挥塔/);
 });
 
 test('ThemePicker 标记当前选中主题', () => {
@@ -29,7 +29,7 @@ test('ThemePicker 标记当前选中主题', () => {
   assert.match(html, /aria-pressed="true"/);
 });
 
-test('ThemePicker 对非法值回退专业控制台', () => {
+test('ThemePicker 对非法值回退信号工厂', () => {
   const html = renderToStaticMarkup(
     React.createElement(ThemePicker, {
       value: '__proto__' as any,

@@ -84,6 +84,7 @@ export function CommandPalette({ open, onClose, items }: CommandPaletteProps) {
       open={open}
       onClose={onClose}
       size="md"
+      ariaLabel="命令面板"
       breadcrumb={
         <>
           <Tag tone="mono" size="xs" uppercase>命令</Tag>

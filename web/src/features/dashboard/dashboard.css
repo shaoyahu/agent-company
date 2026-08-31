@@ -3,57 +3,61 @@
   min-height: 100%;
 }
 
-.dashboard-page {
-  display: flex;
-  flex-direction: column;
-}
-
-.page-container {
-  width: min(100%, 1360px);
-  margin: 0 auto;
-  padding: 24px 28px 48px;
-}
-
-.dashboard-page .page-container {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-}
-
-.dashboard-hero-compose {
-  width: min(100%, 1040px);
-  max-width: 1040px;
-  flex: 1;
+.dashboard-page.dashboard-workbench {
+  min-height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 22px;
-  margin: 0 auto;
-  padding: 24px 0 32px;
+  gap: 18px;
+  padding: 28px 18px 22px;
+  background: var(--canvas);
 }
 
-.dashboard-hero-compose > * {
-  width: 100%;
+.dashboard-command-zone {
+  width: min(100%, 1040px);
+  max-width: 1040px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 14px;
 }
 
 .dashboard-opening {
-  text-align: center;
   color: var(--text);
-  font-size: 28px;
-  font-weight: 720;
-  line-height: 1.2;
+  font-size: 16px;
+  font-weight: 650;
+  text-align: center;
+  letter-spacing: 0;
 }
 
 .chat-input-box {
   width: 100%;
 }
 
-.chat-input-box__panel {
+.chat-input-box__operation-panel {
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-panel);
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: calc(var(--ui-radius) + 12px) calc(var(--ui-radius) + 12px) 0 0;
-  background: #fff;
+}
+
+.chat-input-box__operation-panel:focus-within {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--focus-ring), var(--shadow-panel);
+}
+
+.chat-input-box__textarea:focus-visible {
+  outline: none;
+}
+
+.chat-input-box__panel {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-raised);
+  box-shadow: none;
 }
 
 .chat-input-box__actions {
@@ -63,6 +67,11 @@
   padding: 8px 14px 12px;
 }
 
+.chat-input-box__toolbelt {
+  border-top: 1px solid var(--line);
+  background: var(--surface-muted);
+}
+
 .chat-input-box__config {
   display: flex;
   align-items: center;
@@ -70,9 +79,16 @@
   gap: 12px;
   min-height: 48px;
   padding: 8px 14px 10px;
-  border-radius: 0 0 calc(var(--ui-radius) + 12px) calc(var(--ui-radius) + 12px);
-  background: var(--surface);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-2);
+}
+
+.chat-input-box__primary-action {
+  border-color: var(--accent) !important;
+  background: var(--accent) !important;
+  color: var(--on-solid) !important;
 }
 
 .chat-input-box__config-left,
@@ -86,6 +102,60 @@
 .chat-input-box__config-right {
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+.chat-input-box__manager-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-input-box__manager-selector {
+  position: relative;
+  min-width: 0;
+}
+
+.chat-input-box__manager-trigger {
+  max-width: 230px;
+  min-width: 0;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.chat-input-box__manager-trigger:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.chat-input-box__manager-label {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-input-box__manager-status {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.chat-input-box__manager-status[data-ready='false'] {
+  color: var(--warn);
 }
 
 .chat-input-box__folder-trigger,
@@ -107,75 +177,71 @@
   background: var(--surface-2) !important;
 }
 
-.dashboard-section {
-  margin-top: auto;
+.dashboard-section.dashboard-metrics-panel {
+  width: min(100%, 1040px);
+  margin: 0;
 }
 
-.dashboard-stats {
+.dashboard-metrics-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 12px;
-}
-
-.dashboard-stat {
-  min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius);
-  background: var(--surface);
-}
-
-.dashboard-stat__top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  color: var(--subtle);
+  margin-top: 10px;
 }
 
-.dashboard-stat__value {
-  margin-top: 14px;
+.dashboard-metric-cell {
+  min-width: 0;
+  min-height: 72px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas:
+    "icon value"
+    "icon label";
+  align-items: center;
+  column-gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.dashboard-metric-cell__icon {
+  grid-area: icon;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--accent-2);
+  background: var(--surface-muted);
+}
+
+.dashboard-metric-cell__value {
+  grid-area: value;
   color: var(--text);
-  font-family: var(--font-display);
-  font-size: 28px;
+  font-size: 20px;
   font-weight: 700;
   line-height: 1;
 }
 
-.dashboard-stat__label {
-  margin-top: 7px;
+.dashboard-metric-cell__label {
+  grid-area: label;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
-@media (max-width: 1050px) {
-  .dashboard-stats {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 640px) {
-  .page-container {
-    padding: 16px 12px 36px;
+@media (max-width: 720px) {
+  .dashboard-page.dashboard-workbench {
+    padding: 16px 10px;
   }
 
-  .dashboard-stats {
-      grid-template-columns: 1fr;
-    gap: 8px;
+  .dashboard-command-zone {
+    justify-content: flex-start;
   }
 
-  .dashboard-stat {
-    padding: 13px;
-  }
-
-  .dashboard-stat__value {
-    font-size: 24px;
-  }
-
-  .dashboard-hero-compose {
-    padding: 18px 0 20px;
-    align-items: flex-start;
+  .dashboard-metrics-strip {
+    grid-template-columns: 1fr;
   }
 
   .chat-input-box__config {
@@ -188,5 +254,18 @@
     width: 100%;
     flex-wrap: wrap;
     justify-content: flex-start;
+  }
+
+  .chat-input-box__manager-controls {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .chat-input-box__manager-trigger {
+    max-width: 100%;
+  }
+
+  .chat-input-box__manager-status {
+    white-space: normal;
   }
 }

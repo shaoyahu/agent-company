@@ -386,6 +386,43 @@ test('输出超 50000 字符截断', async () => {
   assert.ok(r.output.length <= 50000, `应截断到 50000,实际 ${r.output.length}`);
 });
 
+test('runCliAgent 拒绝非法任务执行超时', async () => {
+  for (const timeoutMs of [-1, 0, 1.5, 600_001]) {
+    makeCliTool({ timeoutMs, name: `bad-timeout-${String(timeoutMs)}` });
+    const result = await runCliAgent({
+      agent: { ...agent, cliTool: `bad-timeout-${String(timeoutMs)}` },
+      task: makeTask(),
+      projectDir: '/tmp',
+    });
+    assert.equal(result.success, false);
+    assert.match(result.output, /timeoutMs 必须是 1 到 600000 之间的整数/);
+  }
+});
+
+test('CLI 仅接收最小宿主环境和显式配置变量', async () => {
+  const secretKey = 'PI_LLM_API_KEY_TEST_ISOLATION';
+  const original = process.env[secretKey];
+  process.env[secretKey] = 'host-secret';
+  try {
+    makeCliTool({
+      command: '/bin/sh',
+      argsTemplate: '-c "printf \'%s|%s|%s\' \\"$PATH\\" \\"$'
+        + secretKey
+        + '\\" \\"$EXPLICIT_CLI_VALUE\\""',
+      env: { EXPLICIT_CLI_VALUE: 'configured-value' },
+    });
+    const result = await runCliAgent({ agent, task: makeTask(), projectDir: '/tmp' });
+    assert.equal(result.success, true);
+    const [pathValue, inheritedSecret, configuredValue] = result.output.split('|');
+    assert.ok(pathValue, 'CLI 仍需获得 PATH');
+    assert.equal(inheritedSecret, '', 'CLI 不得继承 Provider API key');
+    assert.equal(configuredValue, 'configured-value', 'CLI 应获得显式配置变量');
+  } finally {
+    if (original === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = original;
+  }
+});
+
 // =================== quoting 语法(球球 review 2026-08-16 traecli 报"unexpected argument") ===================
 
 test('{prompt:q} quoting — prompt 含空格时,args 应是 1 个 token(防 clap 拒绝)', async () => {
@@ -409,6 +446,20 @@ test('{prompt:q} quoting — prompt 含空格时,args 应是 1 个 token(防 cla
   // 返回给 UI 的 args 也应是 1 个 token
   assert.equal(r.args.length, 3, `args 长度应是 3,实际 ${r.args.length}: ${JSON.stringify(r.args)}`);
   assert.equal(r.args[2], '你好 你能帮我做什么', `第 3 个 token 应是 prompt 整体: ${r.args[2]}`);
+});
+
+test('{{prompt:q}} quoting — 双花括号同样把 prompt 作为单个参数', async () => {
+  makeCliTool({
+    command: '/bin/echo',
+    argsTemplate: 'args-debug --prompt {{prompt:q}}',
+  });
+  const r = await runCliAgent({
+    agent,
+    task: makeTask({ prompt: '你好 你能帮我做什么' }),
+    projectDir: '/tmp',
+  });
+  assert.equal(r.success, true);
+  assert.deepEqual(r.args, ['args-debug', '--prompt', '你好 你能帮我做什么']);
 });
 
 test("{prompt:q} quoting — prompt 含单引号应 escape 成 shell 风格 ('\\'')", async () => {

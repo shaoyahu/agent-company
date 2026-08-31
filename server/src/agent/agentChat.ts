@@ -27,6 +27,8 @@ interface CliAgentOnceResult {
 export interface AgentChatExecutionDeps {
   companyRoot: string;
   getProvider(id: string): LLMProvider | undefined;
+  onTextDelta?(delta: string, content: string): void;
+  forceTextStream?: boolean;
   executeCliAgentOnce(
     agent: AgentConfig,
     prompt: string,
@@ -37,7 +39,11 @@ export interface AgentChatExecutionDeps {
 
 function toPlainText(content: LLMMessage['content']): string {
   if (typeof content === 'string') return content;
-  return content.map((block) => block.type === 'text' ? block.text : '').join('');
+  return content.map((block) => {
+    if (block.type === 'text') return block.text;
+    if (block.type === 'image') return `[image: ${block.mimeType}]`;
+    return '';
+  }).join('');
 }
 
 function cliHistory(messages: LLMMessage[]): string {
@@ -51,6 +57,58 @@ function cliHistory(messages: LLMMessage[]): string {
       return `[${sender}] ${toPlainText(message.content)}`;
     })
     .join('\n');
+}
+
+function messagesContainImages(messages: LLMMessage[]): boolean {
+  return messages.some((message) =>
+    Array.isArray(message.content)
+    && message.content.some((block) => block.type === 'image'),
+  );
+}
+
+async function streamWithoutTools(
+  provider: LLMProvider,
+  request: {
+    messages: LLMMessage[];
+    maxTokens: number;
+    temperature: number;
+  },
+  onTextDelta: (delta: string, content: string) => void,
+): Promise<AgentChatResponse> {
+  const start = Date.now();
+  let text = '';
+  let finalResponse: Awaited<ReturnType<LLMProvider['chat']>> | undefined;
+
+  for await (const chunk of provider.stream({
+    ...request,
+    tools: [],
+  })) {
+    if (chunk.type === 'text' && chunk.text) {
+      text += chunk.text;
+      onTextDelta(chunk.text, text);
+    } else if (chunk.type === 'done') {
+      finalResponse = chunk.response;
+    } else if (chunk.type === 'error') {
+      return {
+        success: false,
+        error: chunk.error ?? '流式回复失败',
+        durationMs: Date.now() - start,
+        executor: 'llm',
+      };
+    }
+  }
+
+  const finalText = finalResponse?.text ?? text;
+  if (!text && finalText) onTextDelta(finalText, finalText);
+  return {
+    success: true,
+    text: finalText,
+    toolCalls: [],
+    usage: finalResponse?.usage ?? { inputTokens: 0, outputTokens: 0 },
+    durationMs: Date.now() - start,
+    stopReason: finalResponse?.stopReason ?? 'end_turn',
+    executor: 'llm',
+  };
 }
 
 export async function executeAgentChat(
@@ -91,6 +149,20 @@ export async function executeAgentChat(
       { role: 'system', content: systemPrompt ?? agent.systemPrompt },
       ...inputMessages,
     ];
+    const tools = messagesContainImages(inputMessages) ? [] : toolDefs;
+    if (deps.onTextDelta && (deps.forceTextStream || tools.length === 0)) {
+      return {
+        response: await streamWithoutTools(
+          provider,
+          {
+            messages,
+            maxTokens: 2000,
+            temperature: 0.7,
+          },
+          deps.onTextDelta,
+        ),
+      };
+    }
     let totalIn = 0;
     let totalOut = 0;
     const toolCallsTrace: Array<{ name: string; input: unknown; output: string }> = [];
@@ -98,7 +170,7 @@ export async function executeAgentChat(
     for (let i = 0; i < 5; i++) {
       const response = await provider.chat({
         messages,
-        tools: toolDefs,
+        tools,
         maxTokens: 2000,
         temperature: 0.7,
       });

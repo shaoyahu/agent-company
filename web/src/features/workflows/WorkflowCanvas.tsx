@@ -17,7 +17,9 @@ import {
 import {
   CheckCircle2,
   CircleStop,
+  GitFork,
   GitBranch,
+  Merge,
   Plus,
   RefreshCw,
   TriangleAlert,
@@ -36,7 +38,6 @@ import {
 import {
   WorkflowInspector,
   type SelectedWorkflowElement,
-  type WorkflowProviderOption,
   type WorkflowAgentOption,
 } from './WorkflowInspector';
 import { WorkflowNodeCard } from './WorkflowNode';
@@ -53,15 +54,13 @@ const MAX_NODE_POSITION_SEARCH_ATTEMPTS = 10_000;
 
 interface WorkflowCanvasProps {
   graph: WorkflowGraph;
-  providers?: WorkflowProviderOption[];
   agents?: WorkflowAgentOption[];
-  providerLabel: (providerId: string, providers?: WorkflowProviderOption[]) => string;
   errors: string[];
   onChange: (graph: WorkflowGraph) => void;
   onError: (message: string) => void;
 }
 
-type AddableNodeType = 'stage' | 'condition' | 'end' | 'loop';
+type AddableNodeType = 'stage' | 'condition' | 'parallel_split' | 'parallel_join' | 'end' | 'loop';
 
 const TOOLBAR_ITEMS: Array<{
   type: AddableNodeType;
@@ -70,6 +69,8 @@ const TOOLBAR_ITEMS: Array<{
 }> = [
   { type: 'stage', label: '添加阶段', icon: CheckCircle2 },
   { type: 'condition', label: '添加条件', icon: GitBranch },
+  { type: 'parallel_split', label: '添加并行分支', icon: GitFork },
+  { type: 'parallel_join', label: '添加并行汇合', icon: Merge },
   { type: 'loop', label: '添加循环', icon: RefreshCw },
   { type: 'end', label: '添加结束', icon: CircleStop },
 ];
@@ -145,7 +146,14 @@ function makeNode(
           agentId: '', inputNodeIds: [], prompt: '', position,
       };
     case 'condition':
-      return { id, type, name: '新条件', description: '', inputNodeIds: [], position };
+        return {
+          id, type, name: '新条件', description: '', inputNodeIds: [],
+          conditionExitCount: 0, position,
+        };
+      case 'parallel_split':
+        return { id, type, name: '并行分支', description: '', position };
+      case 'parallel_join':
+        return { id, type, name: '并行汇合', description: '', position };
     case 'end':
       return { id, type, name: '结束', position };
     case 'loop':
@@ -187,6 +195,11 @@ function makeLoopPair(
       type: 'loop_back',
     },
   };
+}
+
+function conditionIndexFromHandle(sourceHandle: string | null): number | undefined {
+  const match = /^condition-([1-5])$/.exec(sourceHandle ?? '');
+  return match ? Number(match[1]) : undefined;
 }
 
 function connectionKind(sourceHandle: string | null): WorkflowEdge['type'] {
@@ -277,6 +290,11 @@ export function handleWorkflowConnection(
     source: connection.source,
     target: connection.target,
     kind: connectionKind(connection.sourceHandle),
+    sourceHandle: connection.sourceHandle,
+    targetHandle: connection.targetHandle,
+      ...(conditionIndexFromHandle(connection.sourceHandle) === undefined
+        ? {}
+        : { conditionIndex: conditionIndexFromHandle(connection.sourceHandle) }),
   });
   if (result.error) {
     onError(result.error);
@@ -288,9 +306,7 @@ export function handleWorkflowConnection(
 
 export function WorkflowCanvas({
   graph,
-  providers,
   agents,
-  providerLabel,
   errors,
   onChange,
   onError,
@@ -392,30 +408,19 @@ export function WorkflowCanvas({
       viewport,
       bounds ? { width: bounds.width, height: bounds.height } : undefined,
     );
-    const pair = type === 'loop' ? makeLoopPair(currentGraph, position) : null;
-      const created = pair ? null : makeNode(type as Exclude<AddableNodeType, 'loop'>, currentGraph, position);
-      const node = created?.type === 'stage' && !created.agentId && agents?.[0]
-        ? { ...created, agentId: agents[0].id }
-        : created;
-      const preparedPair = pair && agents?.[0]
-        ? {
-            ...pair,
-            nodes: pair.nodes.map(item => item.type === 'loop_end'
-              ? { ...item, exitCondition: { ...item.exitCondition, agentId: agents[0]!.id } }
-              : item),
-          }
-        : pair;
-      const nextGraph: WorkflowGraph = preparedPair
+      const pair = type === 'loop' ? makeLoopPair(currentGraph, position) : null;
+      const node = pair ? null : makeNode(type as Exclude<AddableNodeType, 'loop'>, currentGraph, position);
+      const nextGraph: WorkflowGraph = pair
       ? {
           ...currentGraph,
-            nodes: [...currentGraph.nodes, ...preparedPair.nodes],
-            edges: [...currentGraph.edges, preparedPair.edge],
+            nodes: [...currentGraph.nodes, ...pair.nodes],
+            edges: [...currentGraph.edges, pair.edge],
         }
       : {
           ...currentGraph,
           nodes: [...currentGraph.nodes, node!],
         };
-      setSelectedElement({ kind: 'node', id: preparedPair ? preparedPair.nodes[0]!.id : node!.id });
+      setSelectedElement({ kind: 'node', id: pair ? pair.nodes[0]!.id : node!.id });
     setNodeMenuOpen(false);
     syncLocalGraph(nextGraph);
     onChange(nextGraph);
@@ -534,7 +539,7 @@ export function WorkflowCanvas({
           defaultEdgeOptions={{
             type: 'smoothstep',
             markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
-            style: { strokeWidth: 1.4, stroke: 'var(--subtle)' },
+            style: { strokeWidth: 2.2, stroke: 'var(--text-2)' },
             labelStyle: { fontSize: 11, fill: 'var(--muted)' },
             labelBgStyle: { fill: 'var(--surface)' },
             labelShowBg: true,
@@ -557,9 +562,7 @@ export function WorkflowCanvas({
         <WorkflowInspector
           graph={graph}
           selectedElement={selectedElement}
-          providers={providers}
-            agents={agents}
-          providerLabel={providerLabel}
+          agents={agents}
           onChange={updateGraph}
           onClose={() => setSelectedElement(null)}
           onDelete={deleteElement}

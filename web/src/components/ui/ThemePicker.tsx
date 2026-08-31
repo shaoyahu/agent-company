@@ -8,28 +8,37 @@ interface ThemePickerProps {
 
 const PREVIEW: Record<ThemeId, Record<string, string>> = {
   console: {
-    '--preview-canvas': '#f4f6f8',
-    '--preview-surface': '#ffffff',
-    '--preview-card': '#f8fafb',
-    '--preview-line': '#dce2e7',
-    '--preview-text': '#12181d',
-    '--preview-accent': '#087e8b',
+    '--preview-canvas': '#f0f2ec',
+    '--preview-surface': '#fbfcf8',
+    '--preview-card': '#e7ebe5',
+    '--preview-nav': '#111713',
+    '--preview-line': '#aeb8af',
+    '--preview-text': '#141916',
+    '--preview-muted': '#78837b',
+    '--preview-accent': '#c8f15a',
+    '--preview-shadow': 'none',
   },
   workspace: {
-    '--preview-canvas': '#f7f8fa',
-    '--preview-surface': '#ffffff',
-    '--preview-card': '#f5f7fa',
-    '--preview-line': '#e0e4eb',
-    '--preview-text': '#16181d',
-    '--preview-accent': '#2f6fdf',
+    '--preview-canvas': '#f3eee4',
+    '--preview-surface': '#fffdf8',
+    '--preview-card': '#f0e8dc',
+    '--preview-nav': '#f8f2e8',
+    '--preview-line': '#d8cdbd',
+    '--preview-text': '#282019',
+    '--preview-muted': '#8a7e70',
+    '--preview-accent': '#9b4f27',
+    '--preview-shadow': '0 5px 14px rgba(69, 52, 36, .12)',
   },
   terminal: {
-    '--preview-canvas': '#111513',
-    '--preview-surface': '#171c19',
-    '--preview-card': '#202823',
-    '--preview-line': '#303b34',
-    '--preview-text': '#edf3ef',
-    '--preview-accent': '#56c5aa',
+    '--preview-canvas': '#08111f',
+    '--preview-surface': '#0d1828',
+    '--preview-card': '#14243a',
+    '--preview-nav': '#050b14',
+    '--preview-line': '#3d5777',
+    '--preview-text': '#edf4ff',
+    '--preview-muted': '#7186a0',
+    '--preview-accent': '#58a6ff',
+    '--preview-shadow': '0 7px 18px rgba(0, 0, 0, .4)',
   },
 };
 
@@ -50,12 +59,20 @@ export function ThemePicker({ value, onChange }: ThemePickerProps) {
         >
           <div
             className="theme-picker__preview"
+            data-preview-theme={theme.id}
             style={PREVIEW[theme.id] as CSSProperties}
           >
             <div className="theme-picker__preview-shell">
-              <div className="theme-picker__preview-nav" />
+              <div className="theme-picker__preview-nav">
+                <span />
+                <span />
+                <span />
+              </div>
               <div className="theme-picker__preview-main">
-                <div className="theme-picker__preview-line" />
+                <div className="theme-picker__preview-toolbar">
+                  <div className="theme-picker__preview-line" />
+                  <i />
+                </div>
                 <div className="theme-picker__preview-blocks">
                   <div className="theme-picker__preview-block" />
                   <div className="theme-picker__preview-block" />

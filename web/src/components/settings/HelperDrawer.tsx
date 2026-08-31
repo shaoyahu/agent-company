@@ -5,6 +5,7 @@ import { useWebSocket } from '../../hooks/useWebSocket';
 import { useToast } from '../ui/Toast';
 import { useConfirm } from '../ui/useConfirm';
 import { Select } from '../ui/Select';
+import { MarkdownText } from '../ui/MarkdownText';
 
 interface Message {
   id: string;
@@ -31,7 +32,7 @@ interface HelperDrawerProps {
 }
 
 interface LLMInfo {
-  providers: Array<{ id: string; model: string; enabled: boolean }>;
+  providers: Array<{ id: string; displayName?: string; model: string; enabled: boolean }>;
   selectedId: string | null;
 }
 
@@ -57,9 +58,8 @@ const TAB_PROMPT = {
 
 const SUGGESTED = {
   tools: [
-    '帮我创建一个 shell tool,用来 git commit 带 message',
     '我想调 webhook 通知 Slack,帮我建一个 HTTP tool',
-    'shell tool 怎么写?给我个模板',
+    '帮我创建一个 Prompt tool，把输入整理为简洁的周报',
   ],
   skills: [
     '帮我写一个 brand-voice skill,定义我们的文案风格',
@@ -91,7 +91,7 @@ export function HelperDrawer({ tab, onClose, onJumpToLLM, width = 380 }: HelperD
       const data = await api.providers();
       const enabled = (data.providers ?? []).filter(p => p.enabled);
       setLlmInfo({
-        providers: enabled.map(p => ({ id: p.id, model: p.model, enabled: true })),
+        providers: enabled.map(p => ({ id: p.id, displayName: p.displayName, model: p.model, enabled: true })),
         selectedId: enabled[0]?.id ?? null,
       });
       setSelectedLlmId(prev => prev ?? enabled[0]?.id ?? null);
@@ -235,7 +235,7 @@ export function HelperDrawer({ tab, onClose, onJumpToLLM, width = 380 }: HelperD
                 onChange={setSelectedLlmId}
                 options={llmInfo.providers.map(p => ({
                   value: p.id,
-                  label: `${p.id} · ${p.model}`,
+                  label: `${p.displayName || p.id} · ${p.model}`,
                 }))}
                 size="sm"
                 title="选 LLM"
@@ -516,12 +516,13 @@ function MessageBubble({ msg }: { msg: Message }) {
               borderRadius: 'var(--ui-radius)',
               fontSize: 13,
               lineHeight: 1.6,
-              whiteSpace: 'pre-wrap',
               wordBreak: 'break-word',
               color: msg.status === 'error' ? 'var(--danger)' : 'var(--text)',
             }}
           >
-            {msg.content}
+            {msg.status === 'error'
+              ? msg.content
+              : <MarkdownText value={msg.content} className="helper-drawer__markdown" />}
           </div>
           {msg.toolCalls && msg.toolCalls.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '0 4px' }}>

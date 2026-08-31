@@ -17,6 +17,8 @@ import {
   createEndpointRewriteFetch,
   extractSystem,
   createPiProvider,
+  inferModelInputTypes,
+  effectiveApiKey,
 } from '../../src/llm/pi-bridge.js';
 import type { LLMMessage, ToolDefinition, ContentBlock } from '../../src/llm/types.js';
 
@@ -35,6 +37,22 @@ test('resolvePiProviderId:未知 + type=openai → openai', () => {
 
 test('resolvePiProviderId:未知 + type=anthropic → anthropic', () => {
   assert.equal(resolvePiProviderId('my-custom', 'anthropic'), 'anthropic');
+});
+
+test('inferModelInputTypes:本地 VL 模型声明支持图片输入', () => {
+  assert.deepEqual(
+    inferModelInputTypes('qwen3-vl:30b-a3b-instruct-q4_K_M'),
+    ['text', 'image'],
+  );
+  assert.deepEqual(inferModelInputTypes('llava:13b'), ['text', 'image']);
+  assert.deepEqual(inferModelInputTypes('qwen3:30b-a3b'), ['text']);
+});
+
+test('effectiveApiKey:本地 endpoint 缺 key 时补占位 key', () => {
+  assert.equal(effectiveApiKey('', 'http://localhost:11434/v1/messages'), 'local');
+  assert.equal(effectiveApiKey(undefined, 'http://127.0.0.1:11434/v1/messages'), 'local');
+  assert.equal(effectiveApiKey('real-key', 'http://localhost:11434/v1/messages'), 'real-key');
+  assert.equal(effectiveApiKey('', 'https://api.example.com/v1/messages'), undefined);
 });
 
 // =================== jsonSchemaToTypebox ===================
@@ -237,6 +255,24 @@ test('convertMessages:user content 是 blocks 时 blocksToText 拼成 string', (
   assert.ok(out[0].content.includes('第二行'));
 });
 
+test('convertMessages:user 图片 block 保留为 pi-ai image content', () => {
+  const out = convertMessages([
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '请描述图片' },
+        { type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' },
+      ] as any,
+    },
+  ]);
+
+  assert.equal(out[0].role, 'user');
+  assert.deepEqual(out[0].content, [
+    { type: 'text', text: '请描述图片' },
+    { type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' },
+  ]);
+});
+
 // =================== blocksToText ===================
 
 test('blocksToText:多种 block 拼成文本', () => {
@@ -366,21 +402,11 @@ test('createEndpointRewriteFetch:跨源请求原样转发', async () => {
   }
 });
 
-test('createEndpointRewriteFetch:无 endpoint 时是无效 URL,跨源不被改写', async () => {
-  const fetchFn = createEndpointRewriteFetch('not-a-url');
-  const origFetch = globalThis.fetch;
-  let capturedUrl = '';
-  globalThis.fetch = (async (url: any) => {
-    capturedUrl = typeof url === 'string' ? url : url.url;
-    return new Response('{}');
-  }) as any;
-  try {
-    await fetchFn('https://api.example.com/anything', {});
-    // 无效 endpoint → origin = 'https://invalid.local' → 不同源 → 原样
-    assert.equal(capturedUrl, 'https://api.example.com/anything');
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+test('createEndpointRewriteFetch:拒绝非法 endpoint', () => {
+  assert.throws(
+    () => createEndpointRewriteFetch('not-a-url'),
+    /endpoint 必须是合法的绝对 URL/,
+  );
 });
 
 test('createEndpointRewriteFetch:合并 SDK 加的 query 和 endpoint 的 query', async () => {

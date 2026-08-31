@@ -6,6 +6,7 @@ import type {
   ConversationMember,
   ConversationMessage,
 } from './types.js';
+import { imageBlocksFromConversationMessages } from './messageAttachments.js';
 
 const PROTOCOL_ERROR = '无法识别的群聊发言协议';
 const MAX_PROTOCOL_OUTPUT_BYTES = 256 * 1024;
@@ -130,6 +131,11 @@ function serializeMessages(messages: ConversationMessage[]): string {
     senderType: message.senderType,
     senderId: message.senderId,
     mentions: message.mentions,
+    attachments: message.attachments?.map((attachment) => ({
+      name: attachment.name,
+      size: attachment.size,
+      mimeType: attachment.mimeType,
+    })) ?? [],
     content: message.content,
   })));
 }
@@ -204,13 +210,22 @@ export function createAgentSpeaker(deps: AgentChatExecutionDeps): AgentSpeaker {
             `Agent '${input.agent.id}' 引用了不可用的 LLM '${input.agent.llm}'`,
           );
         }
+        const imageBlocks = imageBlocksFromConversationMessages(input.newMessages);
         const response = await provider.chat({
           messages: [
             {
               role: 'system',
               content: '你是群聊发言决策器，只能按用户给定的输出协议返回结果。',
             },
-            { role: 'user', content: prompt },
+            {
+              role: 'user',
+              content: imageBlocks.length > 0
+                ? [
+                    { type: 'text', text: prompt },
+                    ...imageBlocks,
+                  ]
+                : prompt,
+            },
           ],
           tools: [],
           maxTokens: 2000,

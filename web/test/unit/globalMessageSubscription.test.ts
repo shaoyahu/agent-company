@@ -73,10 +73,15 @@ test('ToastProvider 提供稳定 context value,避免 toast 增删触发消费�
   assert.doesNotMatch(toastSource, /<ToastContext\.Provider value=\{\{ push \}\}>/);
 });
 
+test('Toast 退出动画计时器在卸载时清理', () => {
+  assert.match(toastSource, /exitTimerRef/);
+  assert.match(toastSource, /clearTimeout\(exitTimerRef\.current\)/);
+});
+
 test('项目页复用 App 全局 WebSocket 事件而不是自己再建连接', () => {
   assert.doesNotMatch(boardSource, /import \{ useWebSocket \} from '\.\.\/hooks\/useWebSocket'/);
   assert.doesNotMatch(boardSource, /useWebSocket\(\)/);
-  assert.match(boardSource, /lastEvent\?: any/);
+  assert.match(boardSource, /lastEvent\?: SocketEvent \| null/);
   assert.match(boardSource, /connected: boolean/);
 });
 
@@ -88,7 +93,14 @@ test('项目页只在当前项目相关 message 事件到达时刷新详情', ()
 
 test('useWebSocket 断线后安排重连并在卸载时清理 timer', () => {
   assert.match(webSocketSource, /reconnectTimer/);
-  assert.match(webSocketSource, /window\.setTimeout\(connect/);
+  assert.match(webSocketSource, /window\.setTimeout\(\(\) =>/);
+  assert.match(webSocketSource, /connect\(\);/);
   assert.match(webSocketSource, /window\.clearTimeout\(reconnectTimer\)/);
-  assert.match(webSocketSource, /if \(!stopped\)/);
+  assert.match(webSocketSource, /if \(stopped\) return;/);
+});
+
+test('useWebSocket 忽略已替换或已卸载连接的迟到事件', () => {
+  assert.match(webSocketSource, /if \(stopped \|\| wsRef\.current !== ws\) return;/);
+  assert.match(webSocketSource, /wsRef\.current = null;/);
+  assert.match(webSocketSource, /ws\?\.close\(\);/);
 });

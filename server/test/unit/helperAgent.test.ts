@@ -138,6 +138,18 @@ test('execCreateTool:无效 type 报错', async () => {
   assert.equal(r.success, false);
 });
 
+test('execCreateTool:拒绝已禁用的 shell 工具且不写入', async () => {
+  const result = await execMetaTool('create_custom_tool', {
+    name: 'blocked-shell',
+    type: 'shell',
+    config: { command: 'echo unsafe', params: [] },
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.output, /Shell 工具已禁用/);
+  assert.equal(getDB().prepare('SELECT id FROM custom_tools WHERE id = ?').get('blocked-shell'), undefined);
+});
+
 test('execCreateTool:name 非法字符报错', async () => {
   const r = await execMetaTool('create_custom_tool', {
     name: 'with space',
@@ -161,6 +173,19 @@ test('execCreateTool:同名已存在报错', async () => {
   });
   assert.equal(r.success, false);
   assert.ok(r.output.includes('已存在'));
+});
+
+test('execCreateTool:数组 config 被拒绝且不写入损坏配置', async () => {
+  const result = await execMetaTool('create_custom_tool', {
+    name: 'array-config',
+    type: 'http',
+    config: [],
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.output, /config 必须是对象/);
+  const row = getDB().prepare('SELECT id FROM custom_tools WHERE id = ?').get('array-config');
+  assert.equal(row, undefined);
 });
 
 // =================== execUpdateTool ===================
@@ -204,13 +229,31 @@ test('execUpdateTool:不传 config 时保留原 config', async () => {
   assert.deepEqual(t!.config, { url: 'https://original' });
 });
 
+test('execUpdateTool:数组 config 被拒绝且保留原配置', async () => {
+  await execMetaTool('create_custom_tool', {
+    name: 'safe-update',
+    type: 'http',
+    config: { url: 'https://original' },
+  });
+
+  const result = await execMetaTool('update_custom_tool', {
+    name: 'safe-update',
+    config: [],
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.output, /config 必须是对象/);
+  const tool = new (await import('../../src/store/customTools.js')).CustomToolRepo().getByName('safe-update');
+  assert.deepEqual(tool?.config, { url: 'https://original' });
+});
+
 // =================== execDeleteTool ===================
 
 test('execDeleteTool:删除存在的 tool', async () => {
   await execMetaTool('create_custom_tool', {
     name: 'del',
-    type: 'shell',
-    config: { command: 'echo' },
+    type: 'prompt',
+    config: { template: '删除测试' },
   });
   const r = await execMetaTool('delete_custom_tool', { name: 'del' });
   assert.equal(r.success, true);

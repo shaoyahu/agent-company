@@ -104,6 +104,29 @@ function makeConditionGraph(): WorkflowGraph {
   };
 }
 
+test('条件节点上的出口配置优先于条件边副本', async () => {
+  const graph = makeConditionGraph();
+  const condition = graph.nodes[1];
+  assert.equal(condition?.type, 'condition');
+  if (condition?.type !== 'condition') throw new Error('测试条件节点缺失');
+  condition.conditions = [
+    { type: 'llm_judgment', agentId: 'reviewer', prompt: '节点条件一', inputNodeIds: [] },
+    { type: 'llm_judgment', agentId: 'reviewer', prompt: '节点条件二', inputNodeIds: [] },
+  ];
+  const firstEdge = graph.edges[1];
+  assert.equal(firstEdge?.type, 'condition');
+  if (firstEdge?.type !== 'condition') throw new Error('测试条件边缺失');
+  firstEdge.conditionIndex = 1;
+  const seen: string[] = [];
+  await resolveNextNodeAsync(graph, 'condition', {}, undefined, {
+    matches: async input => {
+      seen.push(input.prompt);
+      return { matched: true };
+    },
+  });
+  assert.deepEqual(seen, ['节点条件一']);
+});
+
 function makeLoopGraph(): WorkflowGraph {
   return {
     version: 1,
@@ -153,7 +176,6 @@ function makeRuntime(overrides: Partial<WorkflowRuntimeState> = {}): WorkflowRun
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
     ...overrides,
   };
 }
@@ -169,7 +191,6 @@ test('createWorkflowRuntime 从唯一 start 初始化独立状态', () => {
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
   });
   assert.deepEqual(second, first);
   assert.notStrictEqual(first, second);

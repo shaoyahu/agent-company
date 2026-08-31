@@ -108,7 +108,9 @@ export function renderAgentAvatar(value: string | null | undefined, opts: Render
   }
 
   // lucide icon name
-  const LucideIcon = LUCIDE_MAP[value];
+  const LucideIcon = Object.prototype.hasOwnProperty.call(LUCIDE_MAP, value)
+    ? LUCIDE_MAP[value]
+    : undefined;
   if (LucideIcon) {
     return (
       <span

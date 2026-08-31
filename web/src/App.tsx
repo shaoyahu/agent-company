@@ -79,6 +79,10 @@ function AppController() {
   const handledMessageToastIdsRef = useRef(new Set<string>());
   const conversationToastIdsRef = useRef(new Set<string>());
 
+  useEffect(() => {
+    if (!narrowViewport) setMobileNavOpen(false);
+  }, [narrowViewport]);
+
   const navigate = useCallback((next: AppRoute) => {
     const path = routePath(next);
     if (location.pathname !== path) {
@@ -310,6 +314,7 @@ function AppController() {
             projectId={route.projectId}
             lastEvent={lastEvent}
             connected={connected}
+            connectionGeneration={connectionGeneration}
           />
         );
         break;
@@ -335,12 +340,14 @@ function AppController() {
         providerCount={company?.providers?.length ?? 0}
         navigation={navigation}
         sidebarCollapsed={effectiveSidebarCollapsed}
+        mobileMode={narrowViewport}
         mobileNavOpen={mobileNavOpen}
         onToggleSidebar={() => {
           setSidebarUserToggled(true);
           setSidebarCollapsed((collapsed) => !collapsed);
         }}
         onCloseMobileNav={() => setMobileNavOpen(false)}
+        onOpenMobileNav={() => setMobileNavOpen(true)}
         onOpenCommand={() => setCommandOpen(true)}
         onRefresh={() => void refresh(true)}
       >

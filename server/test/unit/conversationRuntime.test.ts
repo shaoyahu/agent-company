@@ -152,9 +152,14 @@ function makeStoppedRuntime(
   onState?: (agentId: string, state: ParticipantState) => void,
   onMessage?: (messageId: string) => void,
   getAgentConfigs: () => AgentConfig[] = () => agents,
-  directReply?: (conversation: Conversation, agentId: string) => Promise<string>,
+  directReply?: (
+    conversation: Conversation,
+    agentId: string,
+    stream?: { messageId: string; onDelta(delta: string, content: string): void },
+  ) => Promise<string>,
   onUpdated?: (conversationId: string) => void,
   scheduler?: any,
+  onMessageDelta?: (event: { messageId: string; delta: string; content: string }) => void,
 ) {
   runtime = new (ConversationRuntimeManager as any)(
     repo,
@@ -162,6 +167,11 @@ function makeStoppedRuntime(
     getAgentConfigs,
     {
       message: (message) => onMessage?.(message.id),
+      messageDelta: (event) => onMessageDelta?.({
+        messageId: event.messageId,
+        delta: event.delta,
+        content: event.content,
+      }),
       state: (event) => {
         states.push({
           agentId: event.agentId,
@@ -184,9 +194,14 @@ function makeRuntime(
   onState?: (agentId: string, state: ParticipantState) => void,
   onMessage?: (messageId: string) => void,
   getAgentConfigs: () => AgentConfig[] = () => agents,
-  directReply?: (conversation: Conversation, agentId: string) => Promise<string>,
+  directReply?: (
+    conversation: Conversation,
+    agentId: string,
+    stream?: { messageId: string; onDelta(delta: string, content: string): void },
+  ) => Promise<string>,
   onUpdated?: (conversationId: string) => void,
   scheduler?: any,
+  onMessageDelta?: (event: { messageId: string; delta: string; content: string }) => void,
 ) {
   const manager = makeStoppedRuntime(
     speaker,
@@ -196,6 +211,7 @@ function makeRuntime(
     directReply,
     onUpdated,
     scheduler,
+    onMessageDelta,
   );
   runtime.start();
   return manager;
@@ -1141,6 +1157,44 @@ test('启动时 direct 的 processing 恢复不调用允许 skip 的群聊 Speak
   assert.deepEqual(
     repo.listMessages(conversation.id).map((message) => message.content),
     ['m1', '恢复后的完整回复'],
+  );
+});
+
+test('direct 流式回复先广播 delta，最终用同一消息 id 落库', async () => {
+  const conversation = repo.create({
+    id: 'direct-stream',
+    kind: 'direct',
+    title: '私聊流式',
+    agentIds: ['agent-a'],
+  });
+  const deltas: Array<{ messageId: string; delta: string; content: string }> = [];
+  const finalMessageIds: string[] = [];
+  const manager = makeRuntime(
+    new RecordingSpeaker(),
+    undefined,
+    (messageId) => finalMessageIds.push(messageId),
+    () => agents,
+    async (_conversation, _agentId, stream) => {
+      assert.ok(stream);
+      stream.onDelta('第一段', '第一段');
+      stream.onDelta('第二段', '第一段第二段');
+      return '第一段第二段';
+    },
+    undefined,
+    undefined,
+    (event) => deltas.push(event),
+  );
+
+  appendHuman(conversation.id, 'm1');
+  manager.notifyMessage(conversation.id);
+  await flushRuntime();
+
+  assert.deepEqual(deltas.map((event) => event.content), ['第一段', '第一段第二段']);
+  assert.equal(finalMessageIds.length, 1);
+  assert.equal(finalMessageIds[0], deltas[0]?.messageId);
+  assert.deepEqual(
+    repo.listMessages(conversation.id).map((message) => [message.id, message.content]),
+    [['m1', 'm1'], [deltas[0]!.messageId, '第一段第二段']],
   );
 });
 

@@ -45,6 +45,7 @@ const CONVERSATION_COLUMNS: Record<string, string[]> = {
     'scheduler_mode',
     'scheduler_llm',
     'scheduler_agent_id',
+    'scheduler_prompt',
     'created_at',
     'updated_at',
   ],
@@ -64,6 +65,7 @@ const CONVERSATION_COLUMNS: Record<string, string[]> = {
     'sender_type',
     'content',
     'mentions',
+    'attachments',
     'protection_boundary',
     'created_at',
   ],
@@ -462,7 +464,7 @@ test('agents 表包含 skills / executor / cli_tool / cli_model 列(迁移就位
   }
 });
 
-test('llm_providers 表包含 path 列(自定义 API path)', () => {
+test('llm_providers 表保留 path 历史兼容列', () => {
   const { dir, path } = freshTmp();
   try {
     const db = getDB(path);

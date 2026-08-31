@@ -4,13 +4,24 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+} from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   installFromContent,
+  installFromUpload,
   uninstallSkill,
   listSkills,
   getSkill,
+  listHub,
 } from '../../src/skills/scanner.js';
 import { InvalidSkillNameError } from '../../src/utils/validateSkillName.js';
 
@@ -75,6 +86,77 @@ test('installFromContent — 无 frontmatter 抛错', async () => {
 test('installFromContent — 空内容抛错', async () => {
   await assert.rejects(installFromContent(''), /empty/);
   await assert.rejects(installFromContent('   \n  '), /empty/);
+});
+
+test('installFromUpload 拒绝指向技能目录外文件的 SKILL.md 符号链接', async () => {
+  const source = mkdtempSync(join(tmpdir(), 'scanner-symlink-'));
+  const archive = join(tmpdir(), `scanner-symlink-${Date.now()}.zip`);
+  const secret = join(tmpdir(), `scanner-secret-${Date.now()}.md`);
+  writeFileSync(secret, 'outside secret');
+  symlinkSync(secret, join(source, 'SKILL.md'));
+  execFileSync('/usr/bin/zip', ['-yr', archive, '.'], { cwd: source });
+  try {
+    await assert.rejects(
+      installFromUpload(readFileSync(archive).toString('base64'), 'skill.zip'),
+      /符号链接/,
+    );
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+    rmSync(archive, { force: true });
+    rmSync(secret, { force: true });
+  }
+});
+
+test('installFromUpload 在解压前拒绝包含回退路径的压缩包', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'scanner-archive-path-'));
+  const source = join(parent, 'source');
+  const archive = join(parent, 'skill.zip');
+  const escaped = join(parent, 'escaped.md');
+  mkdirSync(source);
+  writeFileSync(escaped, VALID_SKILL_MD);
+  execFileSync('/usr/bin/zip', ['-y', archive, '../escaped.md'], { cwd: source });
+  try {
+    await assert.rejects(
+      installFromUpload(readFileSync(archive).toString('base64'), 'skill.zip'),
+      /非法路径/,
+    );
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('installFromUpload 将含 shell 特殊字符的目录名作为普通文件名复制', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'scanner-shell-copy-'));
+  const marker = join(fakeCwd, 'injection-marker');
+  const directoryName = '$(touch injection-marker)';
+  const source = join(parent, directoryName);
+  const archive = join(parent, 'skill.zip');
+  mkdirSync(source);
+  writeFileSync(
+    join(source, 'SKILL.md'),
+    VALID_SKILL_MD.replace('name: test-skill', 'name: shell-safe-skill'),
+  );
+  execFileSync('/usr/bin/zip', ['-qr', archive, directoryName], { cwd: parent });
+
+  try {
+    const result = await installFromUpload(readFileSync(archive).toString('base64'), 'skill.zip');
+    assert.equal(result.name, 'shell-safe-skill');
+    assert.equal(existsSync(marker), false, '目录名不得被 shell 解释执行');
+    assert.equal(
+      existsSync(join(fakeHome, '.minimax', 'skills', 'shell-safe-skill', 'SKILL.md')),
+      true,
+    );
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('installFromUpload 拒绝超过最大归档大小的 base64 内容', async () => {
+  const oversized = Buffer.alloc(20 * 1024 * 1024 + 1).toString('base64');
+  await assert.rejects(
+    installFromUpload(oversized, 'too-large.zip'),
+    /压缩包大小不能超过/,
+  );
 });
 
 test('uninstallSkill — 卸载刚装的 skill', async () => {
@@ -171,4 +253,72 @@ test('getSkill — 路径穿越 name 也被拦(球球 review C1)', () => {
 
 test('getSkill — 不存在返 null,不抛', () => {
   assert.equal(getSkill(process.cwd(), 'nonexistent'), null);
+});
+
+test('扫描技能时忽略指向根目录外的符号链接目录', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'scanner-read-link-outside-'));
+  const skillsRoot = join(fakeHome, '.minimax', 'skills');
+  mkdirSync(skillsRoot, { recursive: true });
+  writeFileSync(
+    join(outside, 'SKILL.md'),
+    '---\nname: linked-outside\ndescription: 外部\n---\n\noutside secret',
+  );
+  symlinkSync(outside, join(skillsRoot, 'linked-outside'));
+
+  try {
+    assert.equal(
+      listSkills(process.cwd()).some((skill) => skill.name === 'linked-outside'),
+      false,
+    );
+    assert.equal(getSkill(process.cwd(), 'linked-outside'), null);
+  } finally {
+    rmSync(join(skillsRoot, 'linked-outside'), { force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('扫描技能时忽略作为符号链接的技能根目录', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'scanner-root-link-outside-'));
+  const skillsRoot = join(fakeHome, '.minimax', 'skills');
+  const skillDir = join(outside, 'outside-skill');
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(
+    join(skillDir, 'SKILL.md'),
+    '---\nname: outside-skill\ndescription: 外部\n---\n\noutside secret',
+  );
+  rmSync(skillsRoot, { recursive: true, force: true });
+  symlinkSync(outside, skillsRoot);
+
+  try {
+    assert.equal(
+      listSkills(process.cwd()).some((skill) => skill.name === 'outside-skill'),
+      false,
+    );
+  } finally {
+    rmSync(skillsRoot, { force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('listHub 忽略损坏、非对象和非法名称的 hub 条目', () => {
+  const minimax = join(fakeHome, '.minimax');
+  mkdirSync(minimax, { recursive: true });
+  writeFileSync(join(minimax, 'skill-hub.json'), JSON.stringify({
+    skills: [
+      { name: 'valid-skill', display_name: '有效技能', description: '说明', source_url: 'https://example.com/skill' },
+      { name: '../escape', display_name: '非法' },
+      { name: '__proto__', display_name: '非法' },
+      { name: 42, display_name: '非法' },
+      null,
+      'not-an-object',
+    ],
+  }));
+
+  assert.deepEqual(listHub(fakeCwd), [{
+    name: 'valid-skill',
+    displayName: '有效技能',
+    description: '说明',
+    sourceUrl: 'https://example.com/skill',
+    installed: false,
+  }]);
 });

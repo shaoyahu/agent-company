@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Play, Pencil, Trash2, Circle, Diamond, X, Search } from 'lucide-react';
+import { Plus, Play, Pencil, Trash2, Circle, Diamond, X, Search, Info } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { Tag } from '../ui/Tag';
@@ -20,6 +20,7 @@ import { PlatformIcon, getPlatformLabel } from '../ui/PlatformIcon';
  */
 interface DBProvider {
   id: string;
+  displayName?: string;
   type: 'anthropic' | 'openai';
   apiKey?: string;   // 留空 = 不更新
   /**
@@ -51,7 +52,7 @@ const PRESETS: Record<string, { type: string; endpoint: string; model: string; l
 
 /**
  * 平台级预设 - 每个平台对应一个完整 endpoint(URL + path),提供该平台下所有主流模型
- * 用户选平台 → 自动填 endpoint → 再选具体模型
+ * endpoint 只用于展示和说明,新增/编辑时不自动写入表单。
  *
  * apiStyle 标记该平台**默认**的协议风格(用户可在 form 里覆盖):
  *   - 'openai'    → OpenAI chat/completions 风格
@@ -64,8 +65,7 @@ interface PlatformPreset {
   type: 'openai' | 'anthropic';
   apiStyle: 'openai' | 'anthropic' | 'both';
   /**
-   * 完整 API URL(含 path),用户选中平台时自动填进 endpoint input。
-   * 用户可改 — 想用三方 API 的 path 直接改这里就行。
+   * 完整 API URL(含 path),只用于平台说明,不自动填进 endpoint input。
    */
   endpoint: string;
   docsUrl?: string;
@@ -286,17 +286,22 @@ export function LLMSettings() {
   }, [lastEvent]);
 
   const handleSave = async (p: DBProvider) => {
-    if (!p.id || !p.type || !p.model) {
-      toast.push({ title: '校验失败', description: 'id / type / model 都是必填', tone: 'warn' });
+    if (!p.displayName?.trim() || !p.type || !p.model) {
+      toast.push({ title: '校验失败', description: '提供商名称 / type / model 都是必填', tone: 'warn' });
       return;
     }
     // 球球 review 2026-08-15:apiKey 留空 = 不传 body 字段(编辑现有 provider 不必每次重填 key)
     // 新建时 apiKey 必填由后端 400 校验
     const body: any = { ...p };
     if (!body.apiKey) delete body.apiKey;
+    if (!editing) delete body.id;
     try {
       // 球球 review HIGH:走 http() helper,失败必 throw(之前 fetch 不 check res.ok,400 也关 modal)
-      await api.upsertProvider(body);
+      if (editing) {
+        await api.updateProvider(p.id, body);
+      } else {
+        await api.upsertProvider(body);
+      }
       toast.push({ title: 'Provider 已保存', tone: 'ok' });
       setShowAdd(false);
       setEditing(null);
@@ -385,7 +390,7 @@ export function LLMSettings() {
           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-2)' }}>db(Web 配置)</span>
           <span style={{ color: 'var(--muted)' }}> &gt; </span>
           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-2)' }}>env (.env)</span>
-          <div style={{ fontSize: 10, color: 'var(--subtle)', marginTop: 2 }}>同 id 的 provider 会被高优先级覆盖。</div>
+          <div style={{ fontSize: 10, color: 'var(--subtle)', marginTop: 2 }}>新增 Provider 会自动生成内部 ID,同一提供商可配置多个模型服务。</div>
         </div>
       </div>
 
@@ -409,6 +414,7 @@ export function LLMSettings() {
               const typeTone: 'openai' | 'anthropic' | 'neutral' =
                 p.type === 'anthropic' ? 'anthropic' :
                 p.type === 'openai' ? 'openai' : 'neutral';
+              const providerTitle = p.displayName || p.id;
               return (
                 <div
                   key={p.id}
@@ -425,7 +431,7 @@ export function LLMSettings() {
                 >
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{p.id}</span>
+                      <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{providerTitle}</span>
                       <Tag tone={typeTone} size="xs" mono>{p.type}</Tag>
                       {!p.enabled && <Tag tone="danger" size="xs">已禁用</Tag>}
                       {p.source && <Tag tone="neutral" size="xs">from {p.source}</Tag>}
@@ -440,6 +446,7 @@ export function LLMSettings() {
                         fontFamily: 'var(--font-mono)',
                       }}
                     >
+                      <div>id · <span style={{ color: 'var(--text-2)' }}>{p.id}</span></div>
                       <div>model · <span style={{ color: 'var(--text-2)' }}>{p.model}</span></div>
                       {p.endpoint && (
                         <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.endpoint}>
@@ -505,14 +512,17 @@ function ProviderEditor({ existing, onSave, onCancel }: {
   onSave: (p: DBProvider) => void;
   onCancel: () => void;
 }) {
-  const [p, setP] = useState<DBProvider>(existing ?? {
-    id: '',
-    type: 'openai',
-    apiKey: '',
-    endpoint: '',
-    model: 'gpt-4o',
-    enabled: true,
-  });
+  const [p, setP] = useState<DBProvider>(() => existing
+    ? { ...existing, displayName: existing.displayName || existing.id }
+    : {
+        id: '',
+        displayName: '',
+        type: 'openai',
+        apiKey: '',
+        endpoint: '',
+        model: 'gpt-4o',
+        enabled: true,
+      });
   const [expandedPlatform, setExpandedPlatform] = useState<string | null>(null);
   const [platformSearch, setPlatformSearch] = useState('');
   // 球球 review 2026-08-15:协议(出入参格式)与模型选择完全无关。
@@ -536,14 +546,16 @@ function ProviderEditor({ existing, onSave, onCancel }: {
   // 球球 review 2026-08-15:"哪来的自动配置模型"
   // 之前 selectPlatform / selectModel 都默默写 model 字段,球球没设就显示默认 model。
   // 改:model 字段**只能**显式设置(手填 input / 批量配 / 平台列表点 model → 弹 confirm)。
-  // 选平台只填 type(首次)+ endpoint,model 保持原值。
+  // 选平台只填 type(首次),endpoint/model 保持原值,避免替用户写入不可见的配置。
   const selectPlatform = (platform: PlatformPreset) => {
     setP({
       ...p,
-      ...(userTouchedProtocolRef.current ? {} : { type: platform.type }),
-      endpoint: platform.endpoint,
+      ...(platform.id === 'ollama' || !userTouchedProtocolRef.current
+        ? { type: platform.type }
+        : {}),
       // 不动 model
     });
+    if (platform.id === 'ollama') userTouchedProtocolRef.current = false;
   };
 
   // selectModel 改语义:不直接写 model,只展开 platform 让球球看到 model 列表
@@ -579,6 +591,15 @@ function ProviderEditor({ existing, onSave, onCancel }: {
     });
   };
 
+  const localOpenAIEndpoint = (() => {
+    if (p.type !== 'openai' || !p.endpoint) return false;
+    try {
+      return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(p.endpoint).hostname);
+    } catch {
+      return false;
+    }
+  })();
+
   const tagColor = (tag?: string) => {
     switch (tag) {
       case 'new': return 'bg-emerald-100 text-emerald-700';
@@ -600,7 +621,7 @@ function ProviderEditor({ existing, onSave, onCancel }: {
           <span style={{ color: 'var(--faint)' }}>·</span>
           <span style={{ color: 'var(--text-2)', letterSpacing: '0.06em' }}>提供商配置</span>
           <span style={{ color: 'var(--faint)' }}>·</span>
-          <span style={{ color: 'var(--muted)' }}>{existing ? `编辑:${existing.id}` : '新建'}</span>
+          <span style={{ color: 'var(--muted)' }}>{existing ? `编辑:${existing.displayName || existing.id}` : '新建'}</span>
           <span style={{ color: 'var(--faint)' }}>·</span>
           <span style={{ color: 'var(--accent)' }}>{PLATFORMS.length} 个平台</span>
         </>
@@ -615,9 +636,9 @@ function ProviderEditor({ existing, onSave, onCancel }: {
             }}
           >
             {p.id ? (
-              <>→ 就绪 · <span style={{ color: 'var(--accent)' }}>{p.id}</span> · {p.model || '模型未选'}</>
+              <>→ 就绪 · <span style={{ color: 'var(--accent)' }}>{p.displayName || p.id}</span> · {p.model || '模型未选'}</>
             ) : (
-              <span style={{ color: 'var(--faint)' }}>请先填写 ID 才能保存</span>
+              <span style={{ color: 'var(--faint)' }}>新增保存后会自动生成内部 ID</span>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -632,18 +653,18 @@ function ProviderEditor({ existing, onSave, onCancel }: {
             </button>
             <button
               onClick={() => onSave(p)}
-              disabled={!p.id || !p.model}
+              disabled={!p.displayName?.trim() || !p.model}
               className="px-3.5 py-1.5 text-sm font-medium transition"
               style={{
                 color: 'var(--on-solid)',
-                background: (!p.id || !p.model) ? 'var(--faint)' : 'var(--text)',
+                background: (!p.displayName?.trim() || !p.model) ? 'var(--faint)' : 'var(--text)',
                 borderRadius: 3,
-                cursor: (!p.id || !p.model) ? 'not-allowed' : 'pointer',
+                cursor: (!p.displayName?.trim() || !p.model) ? 'not-allowed' : 'pointer',
                 fontFamily: "'JetBrains Mono', ui-monospace, monospace",
                 letterSpacing: '0.04em',
               }}
-              onMouseEnter={e => { if (p.id && p.model) e.currentTarget.style.background = 'var(--text-2)'; }}
-              onMouseLeave={e => { if (p.id && p.model) e.currentTarget.style.background = 'var(--text)'; }}
+              onMouseEnter={e => { if (p.displayName?.trim() && p.model) e.currentTarget.style.background = 'var(--text-2)'; }}
+              onMouseLeave={e => { if (p.displayName?.trim() && p.model) e.currentTarget.style.background = 'var(--text)'; }}
             >
               {existing ? '⌘ 保存' : '⌘ 添加'}
             </button>
@@ -879,26 +900,28 @@ function ProviderEditor({ existing, onSave, onCancel }: {
               <div
                 className="text-[10px] px-1.5 py-0.5"
                 style={{
-                  color: p.id ? 'var(--accent)' : 'var(--faint)',
+                  color: p.displayName?.trim() ? 'var(--accent)' : 'var(--faint)',
                   fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-                  background: p.id ? 'var(--accent-soft)' : 'transparent',
-                  border: '1px solid ' + (p.id ? 'var(--accent)' : 'var(--line)'),
+                  background: p.displayName?.trim() ? 'var(--accent-soft)' : 'transparent',
+                  border: '1px solid ' + (p.displayName?.trim() ? 'var(--accent)' : 'var(--line)'),
                   borderRadius: 2,
                 }}
               >
-                {p.id || '未设置'}
+                {p.displayName?.trim() || '未设置'}
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3 mb-3">
-              <Field label="提供商 ID" mono>
+              <Field
+                label="提供商名称"
+                hint="用于展示,可输入中文；内部 ID 会自动生成"
+              >
                 <input
-                  value={p.id}
-                  onChange={e => setP({ ...p, id: e.target.value })}
-                  disabled={!!existing}
-                  placeholder="deepseek-v3 / claude-main"
+                  value={p.displayName ?? ''}
+                  onChange={e => setP({ ...p, displayName: e.target.value })}
+                  placeholder="阿里通义千问 / DeepSeek 备用线路"
                   className="w-full px-2.5 py-1.5 text-sm border focus:outline-none transition"
-                  style={inputStyle(!!existing)}
+                  style={inputStyle(false)}
                 />
               </Field>
               <Field label="模型" mono hint={!p.model ? '未配置 · 留空就报"未配置 model"错' : undefined}>
@@ -914,9 +937,29 @@ function ProviderEditor({ existing, onSave, onCancel }: {
                 />
               </Field>
             </div>
+            {p.id && (
+              <div
+                className="mb-3 text-[10px]"
+                style={{
+                  color: 'var(--subtle)',
+                  fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                }}
+              >
+                internal id · {p.id}
+              </div>
+            )}
 
             <div className="mb-3">
-              <Field label="端点 (URL)" mono hint="完整 API URL,含 path。选平台预设会自动填">
+              <Field
+                label="端点 (URL)"
+                mono
+                hint={(
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    完整 API URL,含 path。需要手动填写。
+                    <EndpointHelpTooltip />
+                  </span>
+                )}
+              >
                 <input
                   value={p.endpoint ?? ''}
                   onChange={e => setP({ ...p, endpoint: e.target.value })}
@@ -928,12 +971,16 @@ function ProviderEditor({ existing, onSave, onCancel }: {
             </div>
 
             <div className="mb-3">
-              <Field label="API 密钥" mono>
+              <Field
+                label="API 密钥"
+                mono
+                hint={localOpenAIEndpoint ? '本地 OpenAI / Ollama 端点无需填写' : undefined}
+              >
                 <input
                   type="password"
                   value={p.apiKey}
                   onChange={e => setP({ ...p, apiKey: e.target.value })}
-                  placeholder="sk-..."
+                  placeholder={localOpenAIEndpoint ? '本地端点无需密钥' : 'sk-...'}
                   className="w-full px-2.5 py-1.5 text-sm border focus:outline-none transition"
                   style={inputStyle(false)}
                 />
@@ -983,7 +1030,9 @@ function ProviderEditor({ existing, onSave, onCancel }: {
                   ? <span style={{ color: 'var(--text)' }}>{p.endpoint.replace(/\/+$/, '')}</span>
                   : <span style={{ color: 'var(--danger)' }}>← 请填写端点</span>}
                 <br />
-                {p.type === 'openai'
+                {localOpenAIEndpoint && !p.apiKey
+                  ? <>本地端点 · 无需用户 API 密钥</>
+                  : p.type === 'openai'
                   ? <>Authorization: Bearer {p.apiKey ? p.apiKey.slice(0, 7) + '...' : '<API_KEY>'}</>
                   : <>x-api-key: {p.apiKey ? p.apiKey.slice(0, 7) + '...' : '<API_KEY>'}</>
                 }
@@ -1091,11 +1140,70 @@ function ApiTag({ apiStyle }: { apiStyle: 'openai' | 'anthropic' | 'both' }) {
   );
 }
 
+function EndpointHelpTooltip() {
+  const [open, setOpen] = useState(false);
+  const tooltipId = 'llm-endpoint-help-tooltip';
+  return (
+    <span
+      style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        aria-describedby={open ? tooltipId : undefined}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 3,
+          padding: 0,
+          border: 0,
+          background: 'transparent',
+          color: 'var(--accent)',
+          cursor: 'help',
+          font: 'inherit',
+        }}
+      >
+        <Info size={12} strokeWidth={1.8} />
+        常见格式
+      </button>
+      {open && (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 'calc(100% + 6px)',
+            zIndex: 30,
+            width: 360,
+            maxWidth: 'min(360px, 80vw)',
+            padding: '8px 10px',
+            border: '1px solid var(--line)',
+            background: 'var(--surface)',
+            boxShadow: '0 8px 24px rgba(15, 23, 42, 0.16)',
+            color: 'var(--text)',
+            fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+            fontSize: 11,
+            lineHeight: 1.6,
+            whiteSpace: 'normal',
+          }}
+        >
+          <span style={{ display: 'block' }}>OpenAI 兼容: https://.../v1/chat/completions</span>
+          <span style={{ display: 'block' }}>Anthropic 兼容: https://.../v1/messages</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
 /**
  * 表单 field wrapper — label 用 Inter(中文不需 monospaced,mono 只给 input 框)
- * hint: 可选灰色提示文字,显示在 label 下面
+ * hint: 可选灰色提示,显示在 label 下面
  */
-function Field({ label, mono, hint, children }: { label: string; mono?: boolean; hint?: string; children: React.ReactNode }) {
+function Field({ label, mono, hint, children }: { label: string; mono?: boolean; hint?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div>
       <label

@@ -5,34 +5,38 @@
 /* ============================================================
  * 设计 token — "Studio 工作室" 风格
  * 配色避开 AI 默认(mica cream / forest green / terracotta),
- * 用近白 + 极淡灰阶 + 1 个深 teal 强调色。
+ * 用清爽灰阶 + 1 个深 teal 强调色。
  * 字体:Outfit display / Inter body / JetBrains Mono 标识与代码。
- * 圆角统一 4px,极少阴影,极淡描边。
+ * 圆角收敛到 6-8px,极少阴影,极淡描边。
  * ============================================================ */
 
 :root {
   /* 背景层 */
-  --canvas: #FAFAF9;        /* 页面背景,极浅暖白 */
-  --surface: #FFFFFF;        /* 卡片/抽屉/弹窗 */
-  --surface-2: #F5F5F4;      /* toolbar / status bar / 禁用背景 */
-  --surface-3: #FFFFFF;      /* hover 高亮 */
+  --canvas: #f4f6f7;        /* 页面背景,极浅灰 */
+  --surface: #ffffff;        /* 卡片/抽屉/弹窗 */
+  --surface-raised: #ffffff; /* 浮起面板 */
+  --surface-muted: #eef2f4;  /* toolbar / status bar / 禁用背景 */
+  --surface-2: var(--surface-muted);
+  --surface-3: #f8fafb;      /* hover 高亮 */
 
   /* 描边 */
-  --line: #E7E5E4;           /* 标准描边 */
-  --line-soft: #F0EFEC;      /* 极淡描边,分隔条 */
+  --line: #dfe5e8;           /* 标准描边 */
+  --line-soft: #edf1f3;      /* 极淡描边,分隔条 */
+  --line-strong: #c7d1d6;    /* 强描边 */
 
   /* 文字 */
-  --text: #0C0A09;            /* 主文字,近黑 */
-  --text-2: #1C1917;          /* 二级文字 */
-  --muted: #57534E;           /* 次要文字 */
-  --subtle: #78716C;          /* 描述/placeholder */
-  --faint: #A8A29E;           /* 极淡文字/icon */
+  --text: #101418;            /* 主文字,近黑 */
+  --text-2: #26313a;          /* 二级文字 */
+  --muted: #5d6b76;           /* 次要文字 */
+  --subtle: #7a8791;          /* 描述/placeholder */
+  --faint: #a5b0b8;           /* 极淡文字/icon */
 
   /* 强调(主) */
-  --accent: #0E7490;          /* deep teal,签名色 */
-  --accent-2: #155E75;        /* hover */
-  --accent-soft: #ECFEFF;     /* 选中底色 */
-  --accent-line: #67E8F9;     /* focus ring */
+  --accent: #0e7490;          /* deep teal,签名色 */
+  --accent-2: #155e75;        /* hover */
+  --accent-soft: #e7f8fb;     /* 选中底色 */
+  --accent-line: #75d7e8;     /* focus ring */
+  --focus-ring: rgba(14, 116, 144, 0.18);
 
   /* 状态色 */
   --ok: #15803D;               /* success / done */
@@ -63,14 +67,16 @@
   --font-mono: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Cascadia Code', ui-monospace, monospace;
 
   /* 阴影(只用极淡的) */
-  --shadow-sm: 0 1px 2px rgba(12, 10, 9, 0.04);
-  --shadow-md: 0 4px 12px rgba(12, 10, 9, 0.06);
-  --shadow-lg: 0 12px 32px rgba(12, 10, 9, 0.08);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.07);
+  --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.1);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 14px 34px rgba(15, 23, 42, 0.06);
+  --shadow-popover: 0 18px 48px rgba(15, 23, 42, 0.16);
 
-  /* 圆角(统一 4px) */
-  --radius-sm: 2px;
-  --radius: 4px;
-  --radius-md: 6px;
+  /* 圆角 */
+  --radius-sm: 3px;
+  --radius: 6px;
+  --radius-md: 8px;
   --radius-lg: 8px;  /* 只用于 modal 大容器 */
 
   /* ============================================================
@@ -78,7 +84,7 @@
    * 这些变量 JS 可在运行时覆盖(document.documentElement.style.setProperty)
    * 改完立即生效,无需刷新
    * ============================================================ */
-  --ui-radius: 4px;              /* sharp=0 | default=4 | rounded=8 — 全局圆角 */
+  --ui-radius: 6px;              /* sharp=0 | default=4 | rounded=8 — 全局圆角 */
   --ui-font-size: 14px;          /* sm=13 | md=14 | lg=16 — 全局基础字号 */
   --ui-sidebar-item-h: 40px;     /* compact=36 | default=40 | comfortable=44 — sidebar nav item 高度 */
   --ui-sidebar-gap: 2px;         /* compact=1 | default=2 | comfortable=4 — sidebar item 间距 */

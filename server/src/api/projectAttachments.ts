@@ -1,14 +1,33 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import type { ContentBlock } from '../llm/types.js';
 
 export interface ProjectAttachmentPayload {
   name: string;
   size: number;
+  mimeType?: string;
   contentBase64: string;
+}
+
+export interface SavedProjectAttachments {
+  inputFiles: string[];
+  imageBlocks: ContentBlock[];
+}
+
+export interface PreparedProjectAttachment extends ProjectAttachmentPayload {
+  content: Buffer;
 }
 
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
+  '.gif': 'image/gif',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
 
 function assertAttachmentArray(value: unknown): ProjectAttachmentPayload[] {
   if (value === undefined) return [];
@@ -34,6 +53,20 @@ function normalizeAttachmentName(value: unknown): string {
   return name;
 }
 
+function imageMimeTypeFor(name: string, mimeType: unknown): string | undefined {
+  if (mimeType !== undefined && typeof mimeType !== 'string') {
+    throw new Error('附件 MIME 类型必须是字符串');
+  }
+  const normalized = typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '';
+  if (normalized.startsWith('image/')) {
+    if (Object.values(IMAGE_MIME_BY_EXTENSION).includes(normalized)) return normalized;
+    throw new Error('图片附件类型仅支持 png、jpeg、webp 或 gif');
+  }
+  const lowerName = name.toLowerCase();
+  const extension = Object.keys(IMAGE_MIME_BY_EXTENSION).find((item) => lowerName.endsWith(item));
+  return extension ? IMAGE_MIME_BY_EXTENSION[extension] : undefined;
+}
+
 function decodeAttachmentContent(attachment: ProjectAttachmentPayload): Buffer {
   if (typeof attachment.size !== 'number' || !Number.isFinite(attachment.size) || attachment.size < 0) {
     throw new Error('附件大小非法');
@@ -54,28 +87,88 @@ function decodeAttachmentContent(attachment: ProjectAttachmentPayload): Buffer {
   return content;
 }
 
+async function ensureDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true });
+  const stats = await lstat(path);
+  if (stats.isSymbolicLink()) {
+    throw new Error('附件目录不能是符号链接');
+  }
+  if (!stats.isDirectory()) {
+    throw new Error('附件目录必须是目录');
+  }
+}
+
+async function writeAttachment(path: string, content: Buffer): Promise<void> {
+  let handle;
+  try {
+    handle = await open(
+      path,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new Error('附件文件不能是符号链接');
+    }
+    throw error;
+  }
+  try {
+    await handle.writeFile(content);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function saveProjectAttachmentsWithImages(
+  projectDir: string,
+  value: unknown,
+): Promise<SavedProjectAttachments> {
+  const prepared = prepareProjectAttachments(value);
+  if (prepared.length === 0) return { inputFiles: [], imageBlocks: [] };
+
+  const agentCompanyDir = join(projectDir, '.agent-company');
+  await ensureDirectory(agentCompanyDir);
+  const attachmentsDir = join(agentCompanyDir, 'attachments');
+  await ensureDirectory(attachmentsDir);
+
+  const inputFiles: string[] = [];
+  const imageBlocks: ContentBlock[] = [];
+  for (const item of prepared) {
+    await writeAttachment(join(attachmentsDir, item.name), item.content);
+    inputFiles.push(`.agent-company/attachments/${item.name}`);
+    if (item.mimeType) {
+      imageBlocks.push({
+        type: 'image',
+        data: item.content.toString('base64'),
+        mimeType: item.mimeType,
+      });
+    }
+  }
+  return { inputFiles, imageBlocks };
+}
+
 export async function saveProjectAttachments(projectDir: string, value: unknown): Promise<string[]> {
+  const saved = await saveProjectAttachmentsWithImages(projectDir, value);
+  return saved.inputFiles;
+}
+
+export function prepareProjectAttachments(value: unknown): PreparedProjectAttachment[] {
   const attachments = assertAttachmentArray(value);
   if (attachments.length === 0) return [];
 
   const names = new Set<string>();
-  const prepared = attachments.map((attachment) => {
+  return attachments.map((attachment) => {
     const name = normalizeAttachmentName(attachment?.name);
     if (names.has(name)) throw new Error(`附件文件名重复: ${name}`);
     names.add(name);
+    const content = decodeAttachmentContent(attachment);
+    const mimeType = imageMimeTypeFor(name, attachment?.mimeType);
     return {
       name,
-      content: decodeAttachmentContent(attachment),
+      size: content.length,
+      ...(mimeType ? { mimeType } : {}),
+      contentBase64: content.toString('base64'),
+      content,
     };
   });
-
-  const attachmentsDir = join(projectDir, '.agent-company', 'attachments');
-  await mkdir(attachmentsDir, { recursive: true });
-
-  const inputFiles: string[] = [];
-  for (const item of prepared) {
-    await writeFile(join(attachmentsDir, item.name), item.content);
-    inputFiles.push(`.agent-company/attachments/${item.name}`);
-  }
-  return inputFiles;
 }

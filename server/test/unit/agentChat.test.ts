@@ -70,6 +70,125 @@ test('LLM 执行保留真实历史并只走非流式 chat，不产生 chunk', as
   assert.equal(streamCalls, 0);
 });
 
+test('LLM 执行遇到图片输入时不传文件工具，避免视觉问答被工具调用劫持', async () => {
+  let receivedTools: unknown = 'not-called';
+  const provider: LLMProvider = {
+    id: 'llm-a',
+    type: 'openai',
+    async chat(request) {
+      receivedTools = request.tools;
+      return {
+        text: '图片里是哆啦A梦',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 12, outputTokens: 4 },
+      };
+    },
+    async *stream() {
+      throw new Error('禁止流式执行');
+    },
+  };
+
+  const result = await executeAgentChat(
+    { ...llmAgent, tools: ['read', 'write'] },
+    [{
+      role: 'user',
+      name: 'human:boss',
+      content: [
+        { type: 'text', text: '这张图片是什么内容？' },
+        { type: 'image', data: 'YWJj', mimeType: 'image/png' },
+      ],
+    }],
+    deps({ getProvider: (id) => id === provider.id ? provider : undefined }),
+  );
+
+  assert.equal(result.response?.text, '图片里是哆啦A梦');
+  assert.deepEqual(receivedTools, []);
+});
+
+test('LLM 执行无工具场景支持流式文本增量', async () => {
+  let chatCalls = 0;
+  const deltas: string[] = [];
+  const provider: LLMProvider = {
+    id: 'llm-a',
+    type: 'openai',
+    async chat() {
+      chatCalls += 1;
+      throw new Error('应走 stream');
+    },
+    async *stream(request) {
+      assert.deepEqual(request.tools, []);
+      yield { type: 'text', text: '第一段' };
+      yield { type: 'text', text: '第二段' };
+      yield {
+        type: 'done',
+        response: {
+          text: '第一段第二段',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 3, outputTokens: 4 },
+        },
+      };
+    },
+  };
+
+  const result = await executeAgentChat(
+    llmAgent,
+    history,
+    deps({
+      getProvider: (id) => id === provider.id ? provider : undefined,
+      onTextDelta: (delta) => deltas.push(delta),
+    }),
+  );
+
+  assert.equal(chatCalls, 0);
+  assert.deepEqual(deltas, ['第一段', '第二段']);
+  assert.equal(result.response?.success, true);
+  assert.equal(result.response?.text, '第一段第二段');
+});
+
+test('LLM 执行 forceTextStream 时即使配置工具也走文本流式', async () => {
+  let chatCalls = 0;
+  const deltas: string[] = [];
+  const provider: LLMProvider = {
+    id: 'llm-a',
+    type: 'openai',
+    async chat() {
+      chatCalls += 1;
+      throw new Error('direct 单聊应走 stream');
+    },
+    async *stream(request) {
+      assert.deepEqual(request.tools, []);
+      yield { type: 'text', text: '流式' };
+      yield { type: 'text', text: '回复' };
+      yield {
+        type: 'done',
+        response: {
+          text: '流式回复',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 5, outputTokens: 2 },
+        },
+      };
+    },
+  };
+
+  const result = await executeAgentChat(
+    { ...llmAgent, tools: ['read', 'write'] },
+    history,
+    deps({
+      getProvider: (id) => id === provider.id ? provider : undefined,
+      onTextDelta: (delta) => deltas.push(delta),
+      forceTextStream: true,
+    }),
+  );
+
+  assert.equal(chatCalls, 0);
+  assert.deepEqual(deltas, ['流式', '回复']);
+  assert.equal(result.response?.success, true);
+  assert.equal(result.response?.text, '流式回复');
+});
+
 test('CLI 带发送者历史且只复用一次单次执行和错误摘要结果', async () => {
   const agent: AgentConfig = {
     ...llmAgent,

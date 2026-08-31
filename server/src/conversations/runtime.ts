@@ -20,6 +20,14 @@ export interface Clock {
 
 export interface ConversationRuntimeEvents {
   message(message: ConversationMessage): void;
+  messageDelta?(event: {
+    conversationId: string;
+    messageId: string;
+    senderId: string;
+    delta: string;
+    content: string;
+    createdAt: number;
+  }): void;
   state(event: {
     conversationId: string;
     agentId: string;
@@ -32,6 +40,10 @@ export interface ConversationRuntimeEvents {
 export type DirectReplyGenerator = (
   conversation: Conversation,
   agentId: string,
+  stream?: {
+    messageId: string;
+    onDelta(delta: string, content: string): void;
+  },
 ) => Promise<string>;
 
 interface ParticipantActor {
@@ -282,6 +294,7 @@ export class ConversationRuntimeManager {
         throw new Error(`Agent '${actor.agentId}' 不存在或未启用`);
       }
       let decision: AgentSpeechDecision;
+      let replyMessageId: string | undefined;
       if (conversation.kind === 'direct') {
         if (!this.generateDirectReply) {
           throw new Error('私聊回复执行器未配置');
@@ -292,11 +305,30 @@ export class ConversationRuntimeManager {
           return;
         }
         actor.inFlight = true;
+        const streamMessageId = randomUUID();
+        const streamCreatedAt = this.clock.now();
+        let streamed = false;
         try {
-          const content = await this.generateDirectReply(conversation, actor.agentId);
+          const content = await this.generateDirectReply(conversation, actor.agentId, {
+            messageId: streamMessageId,
+            onDelta: (delta, partialContent) => {
+              if (!delta) return;
+              if (!this.isCurrent(actor, generation, 'speaking')) return;
+              streamed = true;
+              this.events.messageDelta?.({
+                conversationId: actor.conversationId,
+                messageId: streamMessageId,
+                senderId: actor.agentId,
+                delta,
+                content: partialContent,
+                createdAt: streamCreatedAt,
+              });
+            },
+          });
           if (typeof content !== 'string' || !content.trim()) {
             throw new Error(`Agent '${actor.agentId}' 未返回有效回复`);
           }
+          if (streamed) replyMessageId = streamMessageId;
           decision = { decision: 'speak', content };
         } finally {
           actor.inFlight = false;
@@ -361,6 +393,7 @@ export class ConversationRuntimeManager {
           return;
         }
         const message = this.repo.appendAgentReplyAndCompleteBatch({
+          id: replyMessageId,
           batchId,
           conversationId: actor.conversationId,
           agentId: actor.agentId,

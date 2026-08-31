@@ -23,6 +23,7 @@ export interface Conversation {
   schedulerMode: ConversationSchedulerMode;
   schedulerLlm?: string;
   schedulerAgentId?: string;
+  schedulerPrompt?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -44,8 +45,16 @@ export interface ConversationMessage {
   senderType: ConversationSenderType;
   content: string;
   mentions: string[];
+  attachments?: ConversationAttachment[];
   protectionBoundary?: ConversationProtectionBoundary;
   createdAt: number;
+}
+
+export interface ConversationAttachment {
+  name: string;
+  size: number;
+  mimeType?: string;
+  contentBase64: string;
 }
 
 export interface ConversationDelivery {
@@ -72,6 +81,7 @@ export interface CreateConversationInput {
   schedulerMode?: ConversationSchedulerMode;
   schedulerLlm?: string;
   schedulerAgentId?: string;
+  schedulerPrompt?: string;
 }
 
 export interface AppendConversationMessageInput {
@@ -81,6 +91,7 @@ export interface AppendConversationMessageInput {
   senderType: ConversationSenderType;
   content: string;
   mentions?: unknown[];
+  attachments?: ConversationAttachment[];
   protectionBoundary?: ConversationProtectionBoundary;
 }
 

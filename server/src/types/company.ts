@@ -79,10 +79,7 @@ export interface WorkflowDefinition {
   id: string;
   name: string;
   description?: string;
-  stages: string[];
-  templates: Record<string, WorkflowTaskTemplate[]>;
   graph: import('../workflows/model.js').WorkflowGraph;
-  legacyCompatible: boolean;
   builtIn?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -96,6 +93,7 @@ export interface WorkflowNodeOutputInput {
   sourceName: string;
   outputText: string;
   outputFileRefs: string[];
+  outputArtifactIds: string[];
 }
 
 export type WorkflowNodeControlResult =
@@ -114,6 +112,7 @@ export interface WorkflowNodeOutput {
   outputText: string;
   outputTaskIds: string[];
   outputFileRefs: string[];
+  outputArtifactIds: string[];
   controlResult?: WorkflowNodeControlResult;
   error?: string;
   createdAt: number;
@@ -133,13 +132,31 @@ export interface WorkflowNodeRun {
   error?: string;
 }
 
-export interface SchedulerDecisionRecord {
-  runId: string;
+export interface WorkflowParallelBranchRun {
+  sourceHandle: string;
   nodeId: string;
-  providerId: string;
-  decision: 'approved' | 'rejected';
-  reason: string;
-  decidedAt: number;
+  runId: string;
+  taskIds: string[];
+  status: WorkflowNodeRunStatus;
+}
+
+export interface WorkflowParallelGroupRun {
+  runId: string;
+  splitNodeId: string;
+  joinNodeId: string;
+  iteration: number;
+  branches: WorkflowParallelBranchRun[];
+  integration?: {
+    runId: string;
+    managedBranch: string;
+    worktreePath: string;
+  };
+  integrationConflict?: {
+    error: string;
+    sourceHandle: string;
+    managedBranch: string;
+    worktreePath: string;
+  };
 }
 
 export interface WorkflowRuntimeState {
@@ -150,7 +167,7 @@ export interface WorkflowRuntimeState {
   loopContext?: import('../workflows/model.js').WorkflowConditionContext;
   nodeRuns: WorkflowNodeRun[];
   loopCounts: Record<string, number>;
-  schedulerDecisions: SchedulerDecisionRecord[];
+  parallelGroups?: Record<string, WorkflowParallelGroupRun>;
 }
 
 /**
@@ -168,6 +185,20 @@ export type ProjectStatus =
 
 export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'blocked';
 
+export type ProjectMode = 'creative' | 'solo' | 'manager';
+
+export interface ManagerProjectMetadata {
+  mode: 'manager';
+  managerAgentId: string;
+  managerRuntime: import('../manager/model.js').ManagerRuntimeState;
+}
+
+export type ProjectMetadata =
+  | (Record<string, unknown> & ManagerProjectMetadata)
+  | (Record<string, unknown> & {
+      mode?: Exclude<ProjectMode, 'manager'>;
+    });
+
 export interface Project {
   id: string;
   title: string;
@@ -177,7 +208,7 @@ export interface Project {
   phase: string;
   createdAt: number;
   updatedAt: number;
-  metadata: Record<string, unknown>;
+  metadata: ProjectMetadata;
 }
 
 export interface Task {
@@ -211,10 +242,14 @@ export interface Task {
 export interface Deliverable {
   id: string;
   projectId: string;
-  taskId: string;
-  type: 'prd' | 'design' | 'code' | 'test' | 'doc' | 'video' | 'audio' | 'image' | 'other';
+  taskId?: string;
+  executionRunId?: string;
+  workflowNodeOutputId?: string;
+  type: import('../execution/model.js').ArtifactType;
   path: string;
   mimeType?: string;
+  sizeBytes?: number;
+  sha256?: string;
   metadata: Record<string, unknown>;
   createdAt: number;
 }

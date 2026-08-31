@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { WorkflowGraph, WorkflowNode } from '../../api/client';
-import { getReachableUpstreamNodes } from './workflowModel';
+import {
+  getLoopFeedbackInputNodes,
+  getReachableUpstreamNodes,
+} from './workflowModel';
 
 function labelFor(node: WorkflowNode): string {
   if (node.id === 'start') return '开始';
@@ -25,8 +28,15 @@ export function NodeInputSelector({
   const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({ top: 0, left: 0, width: 0 });
-  const options = getReachableUpstreamNodes(graph, nodeId)
-    .filter(node => !availableIds || availableIds.includes(node.id));
+  const feedbackIds = new Set(getLoopFeedbackInputNodes(graph, nodeId).map(node => node.id));
+  const options = Array.from(
+    new Map(
+      [
+        ...getReachableUpstreamNodes(graph, nodeId),
+        ...getLoopFeedbackInputNodes(graph, nodeId),
+      ].map(node => [node.id, node]),
+    ).values(),
+  ).filter(node => !availableIds || availableIds.includes(node.id));
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +61,7 @@ export function NodeInputSelector({
   const menu = open && typeof document !== 'undefined'
     ? createPortal(
       <div className="workflow-node-inputs__menu" ref={menuRef} role="listbox" aria-multiselectable="true"
-        style={{ position: 'fixed', top: position.top, left: position.left, width: position.width, background: 'var(--surface-1)' }}>
+        style={{ position: 'fixed', top: position.top, left: position.left, width: position.width, background: 'var(--surface)' }}>
         {options.length === 0 ? <div className="workflow-node-inputs__empty">暂无可接收的上游节点</div> : options.map(option => (
           <label className="workflow-node-inputs__option" key={option.id}>
             <input type="checkbox" checked={selectedIds.includes(option.id)} onChange={() => onChange(
@@ -59,7 +69,11 @@ export function NodeInputSelector({
                 ? selectedIds.filter(id => id !== option.id)
                 : [...selectedIds, option.id],
             )} />
-            <span>{labelFor(option)}</span><small>{option.id}</small>
+            <span>
+              {labelFor(option)}
+              {feedbackIds.has(option.id) ? '（上一轮结论）' : ''}
+            </span>
+            <small>{option.id}</small>
           </label>
         ))}
       </div>,

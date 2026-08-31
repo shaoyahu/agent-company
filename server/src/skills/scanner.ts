@@ -17,18 +17,24 @@ import {
   readFileSync,
   readdirSync,
   mkdirSync,
+  mkdtempSync,
   rmSync,
+  cpSync,
   writeFileSync,
   statSync,
+  lstatSync,
+  type Dirent,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { assertValidSkillName, assertPathWithin, InvalidSkillNameError } from '../utils/validateSkillName.js';
-import { safeFetch } from '../utils/safeFetch.js';
+import { readResponseBytes, safeFetch } from '../utils/safeFetch.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+const MAX_ARCHIVE_ENTRIES = 1_000;
+const MAX_ARCHIVE_BYTES = 20 * 1024 * 1024;
 
 export interface SkillMeta {
   name: string;
@@ -72,8 +78,22 @@ function parseFrontmatter(md: string): { name: string; description: string; body
 /** 单个目录扫一次,返回 meta 列表 */
 function scanDir(dir: string, source: 'project' | 'user'): SkillMeta[] {
   if (!existsSync(dir)) return [];
+  try {
+    const rootStats = lstatSync(dir);
+    if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) return [];
+  } catch {
+    return [];
+  }
   const out: SkillMeta[] = [];
   for (const entry of readdirSync(dir)) {
+    const skillDir = join(dir, entry);
+    let stats;
+    try {
+      stats = lstatSync(skillDir);
+    } catch {
+      continue;
+    }
+    if (!stats.isDirectory() || stats.isSymbolicLink()) continue;
     const skillMd = join(dir, entry, 'SKILL.md');
     if (!existsSync(skillMd)) continue;
     try {
@@ -135,13 +155,67 @@ async function installDir(srcDir: string, name: string): Promise<{ installed: st
     rmSync(dest, { recursive: true, force: true });
   }
   mkdirSync(dest, { recursive: true });
-  // 拷贝:用 cp 命令(JSON.stringify 防 shell injection)
   try {
-    await execAsync(`cp -R ${JSON.stringify(srcDir) + '/.'} ${JSON.stringify(dest) + '/'}`);
-  } catch (e: any) {
-    throw new Error(`cp failed: ${e.message}`);
+    for (const entry of readdirSync(srcDir)) {
+      cpSync(join(srcDir, entry), join(dest, entry), { recursive: true });
+    }
+  } catch (error) {
+    throw new Error(`复制技能文件失败: ${error instanceof Error ? error.message : String(error)}`);
   }
   return { installed: dest };
+}
+
+function assertSafeArchiveEntries(output: string): void {
+  const entries = output.split(/\r?\n/).filter(Boolean);
+  if (entries.length > MAX_ARCHIVE_ENTRIES) {
+    throw new Error(`压缩包文件数不能超过 ${MAX_ARCHIVE_ENTRIES}`);
+  }
+  for (const entry of entries) {
+    if (
+      entry.startsWith('/')
+      || entry.includes('\\')
+      || entry.split('/').some((part) => part === '..')
+    ) {
+      throw new Error(`压缩包包含非法路径: ${entry}`);
+    }
+  }
+}
+
+function assertNoSymbolicLinks(root: string): void {
+  const entries = readdirSync(root, { withFileTypes: true }) as Dirent[];
+  for (const entry of entries) {
+    const path = join(root, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`压缩包不能包含符号链接: ${entry.name}`);
+    }
+    if (entry.isDirectory()) assertNoSymbolicLinks(path);
+  }
+}
+
+async function extractSkillArchive(archivePath: string, extractDir: string): Promise<string> {
+  let entries: string;
+  try {
+    ({ stdout: entries } = await execFileAsync('unzip', ['-Z1', archivePath]));
+    assertSafeArchiveEntries(entries);
+    await execFileAsync('unzip', ['-q', archivePath, '-d', extractDir]);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('压缩包')) throw error;
+    throw new Error(`解压技能压缩包失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  assertNoSymbolicLinks(extractDir);
+  const root = readdirSync(extractDir);
+  let skillDir = extractDir;
+  if (root.length === 1 && root[0]) {
+    const candidate = join(extractDir, root[0]);
+    if (statSync(candidate).isDirectory() && existsSync(join(candidate, 'SKILL.md'))) {
+      skillDir = candidate;
+    }
+  }
+  if (!existsSync(join(skillDir, 'SKILL.md'))) {
+    throw new Error('压缩包根目录或唯一一级子目录必须包含 SKILL.md');
+  }
+  return skillDir;
 }
 
 /** 从 URL 装(支持 .zip / .tar.gz / 直传目录) */
@@ -149,44 +223,19 @@ export async function installFromUrl(url: string, nameHint?: string): Promise<{ 
   // 球球 review C4: 下载 URL 走 SSRF deny-list(但允许任意 https 公网 — 用户从 hub 装 skill 要能下)
   const res = await safeFetch(url, undefined, { timeoutMs: 60000 });
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
-  const tmpZip = join(tmpdir(), `skill-${Date.now()}.zip`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  writeFileSync(tmpZip, buf);
-
-  // 解压到一个临时目录
-  const tmpExtract = join(tmpdir(), `skill-extract-${Date.now()}`);
-  mkdirSync(tmpExtract, { recursive: true });
-  // 球球 review LOW #20: 旧 unzip 不挡 zip-slip;用 tar 替代(只支持 .tar.gz,够用)
-  // 但项目当前用 .zip — 先用 unzip,后面 LOW 修 zip-slip
-  await execAsync(`unzip -q ${JSON.stringify(tmpZip)} -d ${JSON.stringify(tmpExtract)}`);
-  rmSync(tmpZip, { force: true });
-
-  // 找 SKILL.md(可能在根目录,也可能在唯一子目录里)
-  const root = readdirSync(tmpExtract);
-  let skillDir = tmpExtract;
-  if (root.length === 1 && root[0]) {
-    const candidate = join(tmpExtract, root[0]);
-    if (statSync(candidate).isDirectory() && existsSync(join(candidate, 'SKILL.md'))) {
-      skillDir = candidate;
-    }
-  }
-  if (!existsSync(join(skillDir, 'SKILL.md'))) {
-    rmSync(tmpExtract, { recursive: true, force: true });
-    throw new Error('downloaded archive does not contain SKILL.md at root or one level deep');
-  }
-
-  // 读 name
-  const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
-  const { name: parsedName } = parseFrontmatter(raw);
-  const finalName = nameHint || parsedName || skillDir.split('/').pop() || 'unnamed-skill';
-
-  // 球球 review C2: installDir 内部已 assertValidSkillName,失败会抛 InvalidSkillNameError
+  const tempDir = mkdtempSync(join(tmpdir(), 'agent-company-skill-'));
   try {
+    const tmpZip = join(tempDir, 'download.zip');
+    writeFileSync(tmpZip, await readResponseBytes(res, MAX_ARCHIVE_BYTES));
+    const skillDir = await extractSkillArchive(tmpZip, join(tempDir, 'extract'));
+    const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+    const { name: parsedName } = parseFrontmatter(raw);
+    const finalName = nameHint || parsedName || skillDir.split('/').pop() || 'unnamed-skill';
     await installDir(skillDir, finalName);
+    return { name: finalName, source: url };
   } finally {
-    rmSync(tmpExtract, { recursive: true, force: true });
+    rmSync(tempDir, { recursive: true, force: true });
   }
-  return { name: finalName, source: url };
 }
 
 /** 从 base64 zip 装 */
@@ -195,34 +244,23 @@ export async function installFromUpload(
   filename: string,
   nameHint?: string,
 ): Promise<{ name: string; source: string }> {
-  const buf = Buffer.from(base64, 'base64');
-  const tmpZip = join(tmpdir(), `skill-upload-${Date.now()}-${filename}`);
-  writeFileSync(tmpZip, buf);
-  // 复用 URL 安装路径(写一个 file:// URL 不合适,直接解压)
-  const tmpExtract = join(tmpdir(), `skill-extract-${Date.now()}`);
-  mkdirSync(tmpExtract, { recursive: true });
-  await execAsync(`unzip -q ${JSON.stringify(tmpZip)} -d ${JSON.stringify(tmpExtract)}`);
-  rmSync(tmpZip, { force: true });
-
-  const root = readdirSync(tmpExtract);
-  let skillDir = tmpExtract;
-  if (root.length === 1 && root[0]) {
-    const candidate = join(tmpExtract, root[0]);
-    if (statSync(candidate).isDirectory() && existsSync(join(candidate, 'SKILL.md'))) {
-      skillDir = candidate;
-    }
+  const archive = Buffer.from(base64, 'base64');
+  if (archive.length > MAX_ARCHIVE_BYTES) {
+    throw new Error(`压缩包大小不能超过 ${MAX_ARCHIVE_BYTES / 1024 / 1024} MiB`);
   }
-  if (!existsSync(join(skillDir, 'SKILL.md'))) {
-    rmSync(tmpExtract, { recursive: true, force: true });
-    throw new Error('uploaded archive does not contain SKILL.md');
+  const tempDir = mkdtempSync(join(tmpdir(), 'agent-company-skill-upload-'));
+  try {
+    const archivePath = join(tempDir, 'upload.zip');
+    writeFileSync(archivePath, archive);
+    const skillDir = await extractSkillArchive(archivePath, join(tempDir, 'extract'));
+    const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+    const { name: parsedName } = parseFrontmatter(raw);
+    const finalName = nameHint || parsedName || 'unnamed-skill';
+    await installDir(skillDir, finalName);
+    return { name: finalName, source: `upload:${filename}` };
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
-  const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
-  const { name: parsedName } = parseFrontmatter(raw);
-  const finalName = nameHint || parsedName || 'unnamed-skill';
-
-  installDir(skillDir, finalName);
-  rmSync(tmpExtract, { recursive: true, force: true });
-  return { name: finalName, source: `upload:${filename}` };
 }
 
 /**
@@ -265,21 +303,34 @@ export async function installFromContent(
 export function listHub(companyRoot: string): HubEntry[] {
   const hubPath = join(homedir(), '.minimax', 'skill-hub.json');
   if (!existsSync(hubPath)) return [];
-  let parsed: any;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(hubPath, 'utf-8'));
   } catch {
     return [];
   }
-  const skills = Array.isArray(parsed.skills) ? parsed.skills : [];
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return [];
+  const skills = Array.isArray((parsed as Record<string, unknown>).skills)
+    ? (parsed as Record<string, unknown>).skills as unknown[]
+    : [];
   const installed = new Set(listSkills(companyRoot).map((s) => s.name));
-  return skills.map((s: any) => ({
-    name: s.name,
-    displayName: s.display_name,
-    description: s.description ?? '',
-    sourceUrl: s.source_url,
-    installed: installed.has(s.name),
-  }));
+  return skills.flatMap((raw): HubEntry[] => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return [];
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.name !== 'string') return [];
+    try {
+      assertValidSkillName(entry.name);
+    } catch {
+      return [];
+    }
+    return [{
+      name: entry.name,
+      ...(typeof entry.display_name === 'string' ? { displayName: entry.display_name } : {}),
+      description: typeof entry.description === 'string' ? entry.description : '',
+      ...(typeof entry.source_url === 'string' ? { sourceUrl: entry.source_url } : {}),
+      installed: installed.has(entry.name),
+    }];
+  });
 }
 
 /** 卸载 = 删除 ~/.minimax/skills/<name>/ */

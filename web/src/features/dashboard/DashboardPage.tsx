@@ -41,26 +41,24 @@ export function DashboardPage({
   ];
 
   return (
-    <div className="dashboard-page">
-      <div className="page-container">
-        <div className="dashboard-hero-compose">
-          <div className="dashboard-opening">等你好久了，现在想推进什么？</div>
-          <ChatInputBox company={company} onCreated={onProjectCreated} />
-        </div>
-
-        <section className="dashboard-section">
-          <SectionHeader eyebrow="OVERVIEW" title="运行概况" count={3} />
-          <div className="dashboard-stats">
-            {stats.map((stat) => (
-              <article className="dashboard-stat" key={stat.label}>
-                <div className="dashboard-stat__top">{stat.icon}</div>
-                <div className="dashboard-stat__value">{stat.value}</div>
-                <div className="dashboard-stat__label">{stat.label}</div>
-              </article>
-            ))}
-          </div>
-        </section>
+    <div className="dashboard-page dashboard-workbench">
+      <div className="dashboard-command-zone">
+        <div className="dashboard-opening">等你好久了，现在想推进什么？</div>
+        <ChatInputBox company={company} onCreated={onProjectCreated} />
       </div>
+
+      <section className="dashboard-section dashboard-metrics-panel">
+        <SectionHeader eyebrow="运行" title="运行概况" count={3} />
+        <div className="dashboard-metrics-strip">
+          {stats.map((stat) => (
+            <article className="dashboard-metric-cell" key={stat.label}>
+              <div className="dashboard-metric-cell__icon">{stat.icon}</div>
+              <div className="dashboard-metric-cell__value">{stat.value}</div>
+              <div className="dashboard-metric-cell__label">{stat.label}</div>
+            </article>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }
