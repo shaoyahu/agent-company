@@ -27,6 +27,7 @@ import {
   ProjectRepo,
   TaskRepo,
 } from '../../src/store/repository.js';
+import { PermissionPolicyRepo } from '../../src/store/execution.js';
 import { WorkflowRepo } from '../../src/store/workflows.js';
 import type { AgentConfig, CompanyConfig } from '../../src/types/company.js';
 import type { WorkflowGraph } from '../../src/workflows/model.js';
@@ -105,6 +106,7 @@ async function makeServer(
     start(projectId: string): Promise<void>;
     onUserMessage(projectId: string): Promise<void>;
   },
+  repositoryExecution?: any,
 ) {
   const companyRoot = mkdtempSync(join(tmpdir(), 'agent-company-project-api-'));
   roots.push(companyRoot);
@@ -137,6 +139,7 @@ async function makeServer(
       departments: () => config.departments,
       merged: () => config,
     } as any,
+    repositoryExecution,
   }, { host: '127.0.0.1', port: 0 });
   return { companyRoot, orchestrator, registry, server };
 }
@@ -511,6 +514,60 @@ test('POST /api/projects 创建主理人元数据并只启动一次主理人运�
       ).length,
       1,
     );
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('POST /api/projects 使用 executionPolicy 初始化项目权限策略并回显 responseMode', async () => {
+  const permissionPolicies = new PermissionPolicyRepo();
+  const { server } = await makeServer(
+    [agent('solo-agent')],
+    undefined,
+    undefined,
+    {
+      repositoryManager: {} as any,
+      customTools: { list: () => [] },
+      permissionPolicies,
+      approvals: {} as any,
+      events: {} as any,
+      artifacts: {} as any,
+      executionService: {} as any,
+      approvalBroker: {} as any,
+    },
+  );
+  try {
+    const response = await server.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: {
+        title: '执行策略项目',
+        initialMessage: '先确认再执行',
+        mode: 'solo',
+        agentId: 'solo-agent',
+        executionPolicy: 'confirm',
+        responseMode: 'direct',
+      },
+    });
+
+    assert.equal(response.statusCode, 200, response.body);
+    const project = response.json();
+    assert.equal(project.metadata.executionPolicy, 'confirm');
+    assert.equal(project.metadata.responseMode, 'direct');
+    assert.equal(project.metadata.thinking, undefined);
+    assert.equal(project.metadata.autoApprove, undefined);
+
+    const decisionByPermission = Object.fromEntries(
+      permissionPolicies
+        .listByProject(project.id)
+        .map(record => [record.permission, record.decision]),
+    );
+    assert.equal(decisionByPermission['workspace.read'], 'allow');
+    assert.equal(decisionByPermission['workspace.write'], 'ask');
+    assert.equal(decisionByPermission['command.general'], 'ask');
+    assert.equal(decisionByPermission['git.commitManagedBranch'], 'ask');
+    assert.equal(decisionByPermission['network.general'], 'ask');
+    assert.equal(decisionByPermission['git.remoteWrite'], 'deny');
   } finally {
     await server.app.close();
   }

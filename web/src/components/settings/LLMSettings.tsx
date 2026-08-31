@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Play, Pencil, Trash2, Circle, Diamond, X, Search, Info } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Plus, Play, Pencil, Trash2, Circle, Info } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { Tag } from '../ui/Tag';
@@ -9,7 +9,6 @@ import { EmptyState } from '../ui/EmptyState';
 import { SectionHeader } from '../ui/SectionHeader';
 import { useToast } from '../ui/Toast';
 import { useConfirm } from '../ui/useConfirm';
-import { PlatformIcon, getPlatformLabel } from '../ui/PlatformIcon';
 
 /**
  * 球球 review 2026-08-15:DBProvider 和 ActiveProvider 合并成一个
@@ -38,225 +37,46 @@ interface DBProvider {
   source?: string;
 }
 
-const PRESETS: Record<string, { type: string; endpoint: string; model: string; label: string }[]> = {
-  openai: [
-    { type: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-5', label: 'OpenAI · gpt-5' },
-    { type: 'openai', endpoint: 'https://api.openai.com/v1', model: 'o3', label: 'OpenAI · o3' },
-    { type: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o', label: 'OpenAI · gpt-4o' },
-  ],
-  anthropic: [
-    { type: 'anthropic', endpoint: '', model: 'claude-sonnet-4-5', label: 'Anthropic · claude-sonnet-4-5' },
-    { type: 'anthropic', endpoint: '', model: 'claude-opus-4-1', label: 'Anthropic · claude-opus-4-1' },
-  ],
-};
-
-/**
- * 平台级预设 - 每个平台对应一个完整 endpoint(URL + path),提供该平台下所有主流模型
- * endpoint 只用于展示和说明,新增/编辑时不自动写入表单。
- *
- * apiStyle 标记该平台**默认**的协议风格(用户可在 form 里覆盖):
- *   - 'openai'    → OpenAI chat/completions 风格
- *   - 'anthropic' → Anthropic messages 风格
- *   - 'both'      → 同时提供两种(智谱 / MiniMax 都有 anthropic 兼容端点)
- */
-interface PlatformPreset {
+interface ConnectionTemplate {
   id: string;
-  name: string;
+  label: string;
+  description: string;
   type: 'openai' | 'anthropic';
-  apiStyle: 'openai' | 'anthropic' | 'both';
-  /**
-   * 完整 API URL(含 path),只用于平台说明,不自动填进 endpoint input。
-   */
   endpoint: string;
-  docsUrl?: string;
-  models: Array<{
-    id: string;
-    label: string;
-    tag?: 'new' | 'reasoning' | 'fast' | 'code';
-  }>;
+  apiKeyHint: string;
 }
-
-/** 按协议给默认 path(用户可改) — 用在协议按钮切换时 */
-const DEFAULT_PATH_BY_TYPE: Record<'openai' | 'anthropic', string> = {
-  openai: '/chat/completions',
-  anthropic: '/v1/messages',
-};
 
 /** 中性 placeholder — 不预设任何具体厂商,告诉用户字段语义 */
 const ENDPOINT_PLACEHOLDER = 'https://your-api.com/v1/chat/completions';
 
-const PLATFORMS: PlatformPreset[] = [
-  // ─── 海外 ───
+const CONNECTION_TEMPLATES: ConnectionTemplate[] = [
   {
-    id: 'openai', name: 'OpenAI', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://api.openai.com/v1/chat/completions',
-    docsUrl: 'https://platform.openai.com/api-keys',
-    models: [
-      { id: 'gpt-5.5', label: 'GPT-5.5', tag: 'new' },
-      { id: 'gpt-5', label: 'GPT-5' },
-      { id: 'gpt-5-mini', label: 'GPT-5 mini', tag: 'fast' },
-      { id: 'o3', label: 'o3', tag: 'reasoning' },
-      { id: 'o3-mini', label: 'o3 mini', tag: 'reasoning' },
-      { id: 'gpt-4.1', label: 'GPT-4.1' },
-    ],
+    id: 'openai-compatible',
+    label: 'OpenAI 兼容',
+    description: '适用于官方接口、代理服务和大多数第三方兼容网关。',
+    type: 'openai',
+    endpoint: 'https://your-api.com/v1/chat/completions',
+    apiKeyHint: '需要填写 API Key',
   },
   {
-    id: 'anthropic', name: 'Anthropic Claude', type: 'anthropic', apiStyle: 'anthropic',
-    endpoint: 'https://api.anthropic.com/v1/messages',
-    docsUrl: 'https://console.anthropic.com/settings/keys',
-    models: [
-      { id: 'claude-opus-4-8', label: 'Claude Opus 4.8', tag: 'new' },
-      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', tag: 'new' },
-      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-      { id: 'claude-3-7-sonnet', label: 'Claude 3.7 Sonnet' },
-      { id: 'claude-3-5-haiku', label: 'Claude 3.5 Haiku', tag: 'fast' },
-    ],
+    id: 'anthropic-compatible',
+    label: 'Anthropic 兼容',
+    description: '适用于 messages 格式接口，端点通常以 /v1/messages 结尾。',
+    type: 'anthropic',
+    endpoint: 'https://your-api.com/v1/messages',
+    apiKeyHint: '需要填写 API Key',
   },
   {
-    id: 'gemini', name: 'Google Gemini', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    docsUrl: 'https://aistudio.google.com/apikey',
-    models: [
-      { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', tag: 'new' },
-      { id: 'gemini-3-pro', label: 'Gemini 3 Pro' },
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', tag: 'fast' },
-    ],
-  },
-  {
-    id: 'grok', name: 'xAI Grok', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://api.x.ai/v1/chat/completions',
-    docsUrl: 'https://console.x.ai',
-    models: [
-      { id: 'grok-4', label: 'Grok 4', tag: 'new' },
-      { id: 'grok-4-mini', label: 'Grok 4 mini', tag: 'fast' },
-      { id: 'grok-3', label: 'Grok 3' },
-    ],
-  },
-  {
-    id: 'mistral', name: 'Mistral', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://api.mistral.ai/v1/chat/completions',
-    docsUrl: 'https://console.mistral.ai',
-    models: [
-      { id: 'mistral-large-latest', label: 'Mistral Large' },
-      { id: 'codestral-latest', label: 'Codestral', tag: 'code' },
-      { id: 'ministral-8b-latest', label: 'Ministral 8B', tag: 'fast' },
-    ],
-  },
-  {
-    id: 'openrouter', name: 'OpenRouter (聚合)', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-    docsUrl: 'https://openrouter.ai/keys',
-    models: [
-      { id: 'anthropic/claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
-      { id: 'openai/gpt-5.5', label: 'GPT-5.5' },
-      { id: 'google/gemini-3.1-pro', label: 'Gemini 3.1 Pro' },
-      { id: 'x-ai/grok-4', label: 'Grok 4' },
-      { id: 'deepseek/deepseek-v4', label: 'DeepSeek V4' },
-      { id: 'minimax/MiniMax-M3', label: 'MiniMax M3' },
-    ],
-  },
-
-  // ─── 国内 ───
-  {
-    id: 'deepseek', name: 'DeepSeek', type: 'openai', apiStyle: 'both',
-    endpoint: 'https://api.deepseek.com/v1/chat/completions',
-    docsUrl: 'https://platform.deepseek.com/api_keys',
-    models: [
-      { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro (1.6T)', tag: 'new' },
-      { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', tag: 'new' },
-      { id: 'deepseek-chat', label: 'DeepSeek Chat (兼容老接口)' },
-      { id: 'deepseek-reasoner', label: 'DeepSeek R1', tag: 'reasoning' },
-    ],
-  },
-  {
-    id: 'moonshot', name: 'Moonshot Kimi', type: 'openai', apiStyle: 'both',
-    endpoint: 'https://api.moonshot.cn/v1/chat/completions',
-    docsUrl: 'https://platform.moonshot.cn/console/api-keys',
-    models: [
-      { id: 'kimi-k3', label: 'Kimi K3 (2.8T)', tag: 'new' },
-      { id: 'kimi-k3-thinking', label: 'Kimi K3 (极致思考)', tag: 'reasoning' },
-      { id: 'kimi-k2-0711-preview', label: 'Kimi K2' },
-      { id: 'moonshot-v1-128k', label: 'Moonshot v1 128k' },
-      { id: 'moonshot-v1-8k', label: 'Moonshot v1 8k', tag: 'fast' },
-    ],
-  },
-  {
-    id: 'qwen', name: '通义千问 (DashScope)', type: 'openai', apiStyle: 'both',
-    endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
-    docsUrl: 'https://dashscope.console.aliyun.com/apiKey',
-    models: [
-      { id: 'qwen3.6-pro', label: 'Qwen3.6-Pro (497B)', tag: 'new' },
-      { id: 'qwen3.5-plus', label: 'Qwen3.5-Plus (397B)' },
-      { id: 'qwen3.5-omni-plus', label: 'Qwen3.5-Omni-Plus (全模态)' },
-      { id: 'qwen3.5-coder', label: 'Qwen3.5-Coder', tag: 'code' },
-      { id: 'qwen3.5-flash', label: 'Qwen3.5-Flash', tag: 'fast' },
-      { id: 'qwen-long', label: 'Qwen Long (1M)' },
-    ],
-  },
-  {
-    id: 'doubao', name: '豆包 (火山引擎)', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
-    docsUrl: 'https://www.volcengine.com/product/doubao',
-    models: [
-      { id: 'doubao-seed-2-1-pro-250623', label: 'Doubao Seed 2.1 Pro', tag: 'new' },
-      { id: 'doubao-seed-2-1-turbo-250623', label: 'Doubao Seed 2.1 Turbo' },
-      { id: 'doubao-seed-2-0-code', label: 'Doubao Seed 2.0 Code', tag: 'code' },
-      { id: 'doubao-seed-2-0-lite', label: 'Doubao Seed 2.0 Lite', tag: 'fast' },
-      { id: 'doubao-seed-1-6-250615', label: 'Doubao Seed 1.6' },
-    ],
-  },
-  {
-    id: 'zhipu', name: '智谱 GLM', type: 'openai', apiStyle: 'both',
-    endpoint: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
-    docsUrl: 'https://bigmodel.cn/console/apikeys',
-    models: [
-      { id: 'glm-5', label: 'GLM-5 (744B 开源旗舰)', tag: 'new' },
-      { id: 'glm-5-turbo', label: 'GLM-5-Turbo (代理优化)', tag: 'new' },
-      { id: 'glm-4.7', label: 'GLM-4.7' },
-      { id: 'glm-4-plus', label: 'GLM-4 Plus' },
-      { id: 'glm-4-flash', label: 'GLM-4 Flash', tag: 'fast' },
-      { id: 'glm-4-long', label: 'GLM-4 Long (1M)' },
-    ],
-  },
-  {
-    id: 'yi', name: '零一万物 Yi', type: 'openai', apiStyle: 'openai',
-    endpoint: 'https://api.lingyiwanwu.com/v1/chat/completions',
-    docsUrl: 'https://platform.lingyiwanwu.com/apikeys',
-    models: [
-      { id: 'yi-large', label: 'Yi Large' },
-      { id: 'yi-medium', label: 'Yi Medium' },
-      { id: 'yi-vision', label: 'Yi Vision' },
-    ],
-  },
-  {
-    id: 'minimax', name: 'MiniMax (MiniMax)', type: 'openai', apiStyle: 'both',
-    endpoint: 'https://api.MiniMax.chat/v1/chat/completions',
-    docsUrl: 'https://platform.MiniMax.chat/user-center/apikeys',
-    models: [
-      { id: 'MiniMax-M3', label: 'MiniMax M3 (196B/11B,1M)', tag: 'new' },
-      { id: 'MiniMax-M3-fast', label: 'MiniMax M3 Fast (1.5x 速度)', tag: 'fast' },
-      { id: 'MiniMax-256k', label: 'MiniMax-256k (M2 系列)' },
-      { id: 'MiniMax-128k', label: 'MiniMax-128k' },
-    ],
-  },
-  {
-    id: 'ollama', name: '本地 Ollama / vLLM', type: 'openai', apiStyle: 'openai',
-    endpoint: 'http://localhost:11434/v1/chat/completions',
-    models: [
-      { id: 'qwen3.6:40b', label: 'qwen3.6:40b (本地)' },
-      { id: 'MiniMax-M3', label: 'MiniMax-M3 (开源)' },
-      { id: 'deepseek-v4-flash', label: 'deepseek-v4-flash (开源)' },
-      { id: 'kimi-k3', label: 'kimi-k3 (开源)' },
-      { id: 'glm-5', label: 'glm-5 (开源)' },
-      { id: 'llama3.3:70b', label: 'llama3.3:70b' },
-    ],
+    id: 'local-openai-compatible',
+    label: '本地 OpenAI 兼容',
+    description: '适用于 LM Studio、Ollama、vLLM、llama.cpp server 等本地服务。',
+    type: 'openai',
+    endpoint: 'http://localhost:1234/v1/chat/completions',
+    apiKeyHint: '本地端点可留空',
   },
 ];
 
-// 平台预设 (PlatformPreset) — 见下面
-// 旧的"快速选择 (QUICK_PICKS)"已删除:用户要的是"选协议 + 选服务商 + 选模型",
-// 快速选择是多余中间层。下面直接用 PLATFORMS + 搜索框。
+// 连接模板只填协议和端点；模型必须由用户按实际服务手动填写。
 
 export function LLMSettings() {
   // 球球 review 2026-08-15:active 和 dbProviders 合并成一份(都是 provider 列表)
@@ -523,45 +343,15 @@ function ProviderEditor({ existing, onSave, onCancel }: {
         model: 'gpt-4o',
         enabled: true,
       });
-  const [expandedPlatform, setExpandedPlatform] = useState<string | null>(null);
-  const [platformSearch, setPlatformSearch] = useState('');
-  // 球球 review 2026-08-15:协议(出入参格式)与模型选择完全无关。
-  // 用 ref 记录"用户是否主动改过协议":
-  //   - true  → 之后 selectPlatform 也不覆盖 type,用户的选择最优先
-  //   - false → 首次选平台可以"自动跟"那个平台原生协议
-  // 初始:编辑现有 provider 视为已改(以现有 type 为准),新建视为未改(初始 type='openai' 会被首次选 Anthropic 平台覆盖)
-  const userTouchedProtocolRef = useRef(!!existing);
-
-  // 按"平台名/id/模型 id"过滤,大小写不敏感
-  const filteredPlatforms = useMemo(() => {
-    const q = platformSearch.trim().toLowerCase();
-    if (!q) return PLATFORMS;
-    return PLATFORMS.filter(pl =>
-      pl.name.toLowerCase().includes(q) ||
-      pl.id.toLowerCase().includes(q) ||
-      pl.models.some(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
-    );
-  }, [platformSearch]);
-
   // 球球 review 2026-08-15:"哪来的自动配置模型"
-  // 之前 selectPlatform / selectModel 都默默写 model 字段,球球没设就显示默认 model。
-  // 改:model 字段**只能**显式设置(手填 input / 批量配 / 平台列表点 model → 弹 confirm)。
-  // 选平台只填 type(首次),endpoint/model 保持原值,避免替用户写入不可见的配置。
-  const selectPlatform = (platform: PlatformPreset) => {
+  // 连接模板只写协议和端点,不写 model。model 必须按实际服务手填。
+  // 改:model 字段**只能**显式设置(手填 input / 批量配)。
+  const selectTemplate = (template: ConnectionTemplate) => {
     setP({
       ...p,
-      ...(platform.id === 'ollama' || !userTouchedProtocolRef.current
-        ? { type: platform.type }
-        : {}),
-      // 不动 model
+      type: template.type,
+      endpoint: template.endpoint,
     });
-    if (platform.id === 'ollama') userTouchedProtocolRef.current = false;
-  };
-
-  // selectModel 改语义:不直接写 model,只展开 platform 让球球看到 model 列表
-  // 真正"填 model"是球球点列表里的"用这个 model"按钮(下面另外实现)
-  const selectModel = (_platform: PlatformPreset, _modelId: string) => {
-    // no-op:由 click handler 显式 setP({ model })
   };
 
   /**
@@ -569,12 +359,9 @@ function ProviderEditor({ existing, onSave, onCancel }: {
    *   - openai ↔ anthropic:替换 endpoint URL 的"最后一段 path"
    *     (如果当前 URL 末尾是 /chat/completions 就改成 /v1/messages,反之亦然;
    *      如果都不是,说明用户填了完全自定义的 path,不动)
-   *   - 标记 userTouchedProtocolRef=true,之后 selectPlatform 也不再覆盖 type
-   *
    * 球球要求"完全不要 mock" — 协议按钮只有 openai / anthropic 两个选项。
    */
   const switchProtocol = (next: 'openai' | 'anthropic') => {
-    userTouchedProtocolRef.current = true;
     let newEndpoint = p.endpoint;
     if (p.endpoint) {
       const url = p.endpoint.replace(/\/$/, '');
@@ -600,16 +387,6 @@ function ProviderEditor({ existing, onSave, onCancel }: {
     }
   })();
 
-  const tagColor = (tag?: string) => {
-    switch (tag) {
-      case 'new': return 'bg-emerald-100 text-emerald-700';
-      case 'reasoning': return 'bg-purple-100 text-purple-700';
-      case 'fast': return 'bg-amber-100 text-amber-700';
-      case 'code': return 'bg-blue-100 text-blue-700';
-      default: return '';
-    }
-  };
-
   return (
     <Modal
       open
@@ -623,7 +400,7 @@ function ProviderEditor({ existing, onSave, onCancel }: {
           <span style={{ color: 'var(--faint)' }}>·</span>
           <span style={{ color: 'var(--muted)' }}>{existing ? `编辑:${existing.displayName || existing.id}` : '新建'}</span>
           <span style={{ color: 'var(--faint)' }}>·</span>
-          <span style={{ color: 'var(--accent)' }}>{PLATFORMS.length} 个平台</span>
+          <span style={{ color: 'var(--accent)' }}>{CONNECTION_TEMPLATES.length} 个模板</span>
         </>
       }
       footer={
@@ -745,143 +522,108 @@ function ProviderEditor({ existing, onSave, onCancel }: {
               )}
             </div>
 
-            {/* 全部平台 — 取代旧的「快速选择」section */}
             <div className="flex-1 flex flex-col min-h-0 px-3 py-3" style={{ overflow: 'hidden' }}>
               <div
-                className="text-[10px] mb-1.5 flex items-center justify-between"
+                className="text-[10px] mb-2"
                 style={{
                   color: 'var(--subtle)',
                   fontFamily: "'JetBrains Mono', ui-monospace, monospace",
                   letterSpacing: '0.06em',
                 }}
               >
-                <span>平台 · {filteredPlatforms.length}/{PLATFORMS.length}</span>
-                {platformSearch && (
-                  <button
-                    onClick={() => setPlatformSearch('')}
-                    style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  >
-                    清空 <X size={10} strokeWidth={2} />
-                  </button>
-                )}
+                连接模板 · {CONNECTION_TEMPLATES.length}
               </div>
-              {/* 搜索框 */}
-              <div className="mb-2 relative">
-                <input
-                  value={platformSearch}
-                  onChange={e => setPlatformSearch(e.target.value)}
-                  placeholder="搜索平台..."
-                  className="w-full pl-7 pr-2 py-1.5 text-[11px] focus:outline-none transition"
-                  style={{
-                    background: 'var(--canvas)',
-                    border: '1px solid var(--line)',
-                    borderRadius: 3,
-                    color: 'var(--text)',
-                    fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-                  }}
-                />
-                <span
-                  style={{
-                    position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)',
-                    color: 'var(--faint)', pointerEvents: 'none', display: 'inline-flex',
-                  }}
-                >
-                  <Search size={12} strokeWidth={1.75} />
-                </span>
-              </div>
-              <div
-                className="flex-1 overflow-y-auto pr-1 min-h-0"
-                style={{
-                  scrollbarWidth: 'thin',
-                  scrollbarColor: 'var(--line-strong) transparent',
-                }}
-              >
-                <div className="space-y-0.5">
-                {filteredPlatforms.length === 0 && (
-                  <div
-                    className="text-[10px] py-3 text-center"
-                    style={{ color: 'var(--faint)', fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}
-                  >
-                    没找到 "{platformSearch}" 的平台
-                  </div>
-                )}
-                {filteredPlatforms.map(platform => {
-                  const expanded = expandedPlatform === platform.id;
-                  const platformSelected = p.endpoint === platform.endpoint && p.type === platform.type;
+              <div className="space-y-2">
+                {CONNECTION_TEMPLATES.map(template => {
+                  const selected = p.endpoint === template.endpoint && p.type === template.type;
                   return (
-                    <div key={platform.id}>
-                      <button
-                        onClick={() => {
-                          if (!platformSelected) selectPlatform(platform);
-                          setExpandedPlatform(expanded ? null : platform.id);
-                        }}
-                        className="w-full text-left px-2 py-1.5 text-[11px] flex items-center gap-2 transition"
-                        style={{
-                          background: platformSelected ? 'var(--accent-soft)' : 'transparent',
-                          color: platformSelected ? 'var(--accent)' : 'var(--text-2)',
-                          borderLeft: platformSelected ? '2px solid var(--accent)' : '2px solid transparent',
-                          borderRadius: 2,
-                        }}
-                        onMouseEnter={e => { if (!platformSelected) e.currentTarget.style.background = 'var(--surface-2)'; }}
-                        onMouseLeave={e => { if (!platformSelected) e.currentTarget.style.background = 'transparent'; }}
-                      >
-                        <span style={{ color: 'var(--faint)', fontFamily: "'JetBrains Mono', ui-monospace, monospace", fontSize: '10px' }}>
-                          {expanded ? '▾' : '▸'}
+                    <button
+                      key={template.id}
+                      type="button"
+                      onClick={() => selectTemplate(template)}
+                      className="w-full text-left p-2.5 transition"
+                      style={{
+                        background: selected ? 'var(--accent-soft)' : 'var(--canvas)',
+                        border: '1px solid ' + (selected ? 'var(--accent)' : 'var(--line)'),
+                        borderLeft: '3px solid ' + (template.type === 'openai' ? 'var(--ok)' : 'var(--cat-anthropic)'),
+                        borderRadius: 4,
+                        color: 'var(--text)',
+                      }}
+                      onMouseEnter={e => { if (!selected) e.currentTarget.style.background = 'var(--surface-2)'; }}
+                      onMouseLeave={e => { if (!selected) e.currentTarget.style.background = 'var(--canvas)'; }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="text-[12px] font-semibold"
+                          style={{ fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}
+                        >
+                          {template.label}
                         </span>
-                        <PlatformIcon id={platform.id} size={14} branded={platformSelected} />
-                        <span className="flex-1 truncate">{platform.name}</span>
-                        <ApiTag apiStyle={platform.apiStyle} />
-                      </button>
-                      {expanded && (
-                        <div className="ml-5 my-1 space-y-0.5 border-l pl-2" style={{ borderColor: 'var(--line)' }}>
-                          {platform.models.map(m => {
-                            const isSelected = p.model === m.id;
-                            return (
-                              <button
-                                key={m.id}
-                                onClick={() => setP({ ...p, model: m.id })}
-                                className="w-full text-left px-1.5 py-1 text-[10px] flex items-center gap-1.5 transition"
-                                style={{
-                                  background: isSelected ? 'var(--accent)' : 'transparent',
-                                  color: isSelected ? 'var(--on-solid)' : 'var(--muted)',
-                                  borderRadius: 2,
-                                  fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-                                }}
-                                onMouseEnter={e => { if (!isSelected) e.currentTarget.style.background = 'var(--surface-2)'; }}
-                                onMouseLeave={e => { if (!isSelected) e.currentTarget.style.background = 'transparent'; }}
-                              >
-                                <span className="truncate flex-1">{m.id}</span>
-                                {m.tag && (
-                                  <span style={{
-                                    color: isSelected ? 'var(--on-solid)' : tagFgColor(m.tag),
-                                    fontSize: '9px',
-                                    opacity: 0.7,
-                                  }}>
-                                    [{m.tag}]
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                          {platform.docsUrl && (
-                            <a
-                              href={platform.docsUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="block px-1.5 py-1 text-[10px] hover:underline"
-                              style={{ color: 'var(--accent)', fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}
-                            >
-                              → 获取 API Key
-                            </a>
-                          )}
-                        </div>
-                      )}
-                    </div>
+                        <span
+                          className="text-[9px] px-1.5 py-0.5"
+                          style={{
+                            color: template.type === 'openai' ? 'var(--ok)' : 'var(--cat-anthropic)',
+                            background: template.type === 'openai' ? 'var(--ok-soft)' : 'var(--cat-anthropic-soft)',
+                            borderRadius: 2,
+                            fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                          }}
+                        >
+                          {template.type}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-1 text-[10px] leading-4"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        {template.description}
+                      </div>
+                      <div
+                        className="mt-2 text-[10px]"
+                        style={{
+                          color: selected ? 'var(--accent)' : 'var(--subtle)',
+                          fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                          wordBreak: 'break-all',
+                        }}
+                      >
+                        {template.endpoint}
+                      </div>
+                      <div
+                        className="mt-1 text-[10px]"
+                        style={{ color: 'var(--faint)' }}
+                      >
+                        {template.apiKeyHint}
+                      </div>
+                    </button>
                   );
                 })}
               </div>
+              <div
+                className="mt-3 p-2.5 text-[10px] leading-4"
+                style={{
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--line)',
+                  borderRadius: 4,
+                  color: 'var(--muted)',
+                }}
+              >
+                模板不会写入模型字段。先启动服务，再把 /v1/models 返回的 id 填到右侧模型输入框。
+              </div>
+              <div
+                className="mt-3 p-2.5 text-[10px]"
+                style={{
+                  background: 'var(--on-solid)',
+                  border: '1px solid var(--line)',
+                  borderRadius: 4,
+                  color: 'var(--subtle)',
+                  fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                  wordBreak: 'break-all',
+                }}
+              >
+                GET {p.endpoint && p.endpoint.trim()
+                  ? p.endpoint.replace(/\/chat\/completions\/?$/, '/models').replace(/\/messages\/?$/, '/models')
+                  : 'https://your-api.com/v1/models'}
+              </div>
             </div>
-          </div>
         </div>
 
         {/* 右栏:当前配置(表单) */}
@@ -919,9 +661,11 @@ function ProviderEditor({ existing, onSave, onCancel }: {
                 <input
                   value={p.displayName ?? ''}
                   onChange={e => setP({ ...p, displayName: e.target.value })}
-                  placeholder="阿里通义千问 / DeepSeek 备用线路"
+                  placeholder="本地模型 / 备用线路"
+                  style={{
+                    ...inputStyle(false),
+                  }}
                   className="w-full px-2.5 py-1.5 text-sm border focus:outline-none transition"
-                  style={inputStyle(false)}
                 />
               </Field>
               <Field label="模型" mono hint={!p.model ? '未配置 · 留空就报"未配置 model"错' : undefined}>
@@ -1091,55 +835,6 @@ function ProtocolBtn({ label, hint, active, onClick, isLast }: {
   );
 }
 
-/**
- * API 协议 tag — 平台列表里的彩色协议标识
- */
-function ApiTag({ apiStyle }: { apiStyle: 'openai' | 'anthropic' | 'both' }) {
-  if (apiStyle === 'both') {
-    return (
-      <span
-        className="text-[9px] px-1"
-        style={{
-          color: 'var(--accent)',
-          background: 'var(--accent-soft)',
-          borderRadius: 2,
-          fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-        }}
-      >
-        ⇄
-      </span>
-    );
-  }
-  if (apiStyle === 'anthropic') {
-    return (
-      <span
-        className="text-[9px] px-1"
-        style={{
-          color: 'var(--cat-anthropic)',
-          background: 'var(--cat-anthropic-soft)',
-          borderRadius: 2,
-          fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-        }}
-      >
-        A
-      </span>
-    );
-  }
-  return (
-    <span
-      className="text-[9px] px-1"
-      style={{
-        color: 'var(--ok)',
-        background: 'var(--ok-soft)',
-        borderRadius: 2,
-        fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-      }}
-    >
-      O
-    </span>
-  );
-}
-
 function EndpointHelpTooltip() {
   const [open, setOpen] = useState(false);
   const tooltipId = 'llm-endpoint-help-tooltip';
@@ -1245,17 +940,4 @@ function inputStyle(disabled: boolean): React.CSSProperties {
     color: 'var(--text)',
     outline: 'none',
   };
-}
-
-/**
- * tag 文字颜色(展开后的模型 tag)
- */
-function tagFgColor(tag: string): string {
-  switch (tag) {
-    case 'new': return 'var(--ok)';
-    case 'reasoning': return '#7C3AED';
-    case 'fast': return '#B45309';
-    case 'code': return '#1D4ED8';
-    default: return 'var(--muted)';
-  }
 }

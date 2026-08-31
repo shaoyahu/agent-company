@@ -36,8 +36,8 @@ test('ChatInputBox 提供创造模式和 SOLO 模式，创建参数保持模式�
     workflowId: 'standard',
     agentId: 'solo-agent',
     managerAgentId: 'manager-agent',
-    thinking: true,
-    autoApprove: 'always' as const,
+    responseMode: 'planned' as const,
+    executionPolicy: 'auto' as const,
     attachments: [],
   };
   assert.deepEqual(buildCreateProjectPayload({
@@ -49,8 +49,8 @@ test('ChatInputBox 提供创造模式和 SOLO 模式，创建参数保持模式�
     projectDir: '/tmp/project',
     mode: 'creative',
     workflowId: 'standard',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
   });
   assert.deepEqual(buildCreateProjectPayload({
     ...common,
@@ -61,8 +61,8 @@ test('ChatInputBox 提供创造模式和 SOLO 模式，创建参数保持模式�
     projectDir: '/tmp/project',
     mode: 'solo',
     agentId: 'solo-agent',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
   });
   assert.deepEqual(getProjectCreatedOptions('creative'), { autoStart: true });
   assert.deepEqual(getProjectCreatedOptions('solo'), { autoStart: false });

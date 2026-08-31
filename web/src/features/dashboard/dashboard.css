@@ -41,7 +41,7 @@
   border-radius: 8px;
   background: var(--surface-raised);
   box-shadow: var(--shadow-panel);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .chat-input-box__operation-panel:focus-within {

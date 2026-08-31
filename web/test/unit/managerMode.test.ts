@@ -259,8 +259,8 @@ test('经理模式生成精确请求并保留设置与附件', () => {
     workflowId: 'standard',
     agentId: 'solo-agent',
     managerAgentId: 'manager-1',
-    thinking: false,
-    autoApprove: 'prompt',
+    responseMode: 'direct',
+    executionPolicy: 'confirm',
     attachments,
   });
 
@@ -270,8 +270,8 @@ test('经理模式生成精确请求并保留设置与附件', () => {
     projectDir: '/tmp/manager-project',
     mode: 'manager',
     managerAgentId: 'manager-1',
-    thinking: false,
-    autoApprove: 'prompt',
+    responseMode: 'direct',
+    executionPolicy: 'confirm',
     attachments,
   });
   assert.equal(Object.hasOwn(payload, 'agentId'), false);
@@ -285,8 +285,8 @@ test('创造与 SOLO 请求继续只携带各自模式选择', () => {
     workflowId: 'standard',
     agentId: 'solo-agent',
     managerAgentId: 'manager-1',
-    thinking: true,
-    autoApprove: 'always' as const,
+    responseMode: 'planned' as const,
+    executionPolicy: 'auto' as const,
     attachments: [] as ProjectAttachment[],
   };
 
@@ -299,8 +299,8 @@ test('创造与 SOLO 请求继续只携带各自模式选择', () => {
     projectDir: '/tmp/project',
     mode: 'creative',
     workflowId: 'standard',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
   });
   assert.deepEqual(buildCreateProjectPayload({
     ...common,
@@ -311,8 +311,8 @@ test('创造与 SOLO 请求继续只携带各自模式选择', () => {
     projectDir: '/tmp/project',
     mode: 'solo',
     agentId: 'solo-agent',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
   });
 });
 
@@ -339,6 +339,29 @@ test('ChatInputBox 提供可访问的主理人模式控件和状态反馈', () =
   assert.match(chatInputSource, /className="chat-input-box__manager-status"/);
   assert.match(chatInputSource, /role="status"/);
   assert.match(chatInputSource, /aria-live="polite"/);
+});
+
+test('ChatInputBox 首页展示执行策略并用按钮直接切换响应风格', () => {
+  assert.match(chatInputSource, /执行策略/);
+  assert.match(chatInputSource, /自动执行/);
+  assert.match(chatInputSource, /执行前确认/);
+  assert.match(chatInputSource, /只读规划/);
+  assert.match(chatInputSource, /先规划再执行/);
+  assert.match(chatInputSource, /直接执行/);
+  assert.match(chatInputSource, /aria-label="响应风格"/);
+  assert.match(chatInputSource, /setResponseMode\(mode => mode === 'planned' \? 'direct' : 'planned'\)/);
+  assert.doesNotMatch(chatInputSource, /高级设置/);
+  assert.doesNotMatch(chatInputSource, /chat-input-box__advanced-menu/);
+  assert.doesNotMatch(chatInputSource, /始终授权/);
+  assert.doesNotMatch(chatInputSource, /从不授权/);
+  assert.doesNotMatch(chatInputSource, /<Brain[\s\S]*?>\s*思考/);
+});
+
+test('ChatInputBox 输入框容器允许工具菜单浮出边界', () => {
+  assert.match(
+    dashboardCss,
+    /\.chat-input-box__operation-panel\s*\{[^}]*overflow:\s*visible/s,
+  );
 });
 
 test('经理控件在桌面避免文字重叠并在移动端换行', () => {

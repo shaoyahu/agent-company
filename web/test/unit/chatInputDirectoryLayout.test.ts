@@ -77,8 +77,8 @@ test('首页输入内容作为 initialMessage 传给项目,不再拆成项目标
     workflowId: 'standard',
     agentId: 'solo-agent',
     managerAgentId: 'manager-agent',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
     attachments: [],
   }), {
     title: '新的创造项目',
@@ -86,8 +86,8 @@ test('首页输入内容作为 initialMessage 传给项目,不再拆成项目标
     projectDir: '/tmp/project',
     mode: 'creative',
     workflowId: 'standard',
-    thinking: true,
-    autoApprove: 'always',
+    responseMode: 'planned',
+    executionPolicy: 'auto',
   });
 });
 

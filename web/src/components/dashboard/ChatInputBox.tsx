@@ -5,7 +5,7 @@
  *  - 模仿 Cursor / Claude Code 风格(大输入框 + 工具行)
  *  - 输入话后立即开始:createProject → tick → navigate
  *  - 创造模式必须选流程,SOLO 模式必须选 Agent,并且必须选项目目录文件夹(白名单,不能任意)
- *  - 工具按钮:`+` 附件 / 清空输入 / `始终授权` 自动 approve / `思考` toggle
+ *  - 工具按钮:`+` 附件 / 清空输入 / 执行策略 / 响应风格切换
  *
  * 设计取舍:
  *  - 不做 @ 命令面板(MVP 简化,以后可加)
@@ -55,8 +55,8 @@ interface ProjectCreationState extends ProjectModeSelection {
 }
 
 interface ProjectPayloadInput extends Omit<ProjectCreationState, 'agents' | 'creating'> {
-  thinking: boolean;
-  autoApprove: 'always' | 'never' | 'prompt';
+  responseMode: 'planned' | 'direct';
+  executionPolicy: 'auto' | 'confirm' | 'readonly';
   attachments: ProjectAttachment[];
 }
 
@@ -177,8 +177,8 @@ export function buildCreateProjectPayload(
     projectDir: input.projectDir,
     mode: input.mode,
     ...modeSelection,
-    thinking: input.thinking,
-    autoApprove: input.autoApprove,
+    responseMode: input.responseMode,
+    executionPolicy: input.executionPolicy,
     ...(input.attachments.length > 0
       ? { attachments: input.attachments }
       : {}),
@@ -219,8 +219,8 @@ export function ChatInputBox({ company, onCreated }: {
   const [projectMode, setProjectMode] = useState<ProjectMode>('creative');
   const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
   const [workflowId, setWorkflowId] = useState(DEFAULT_WORKFLOW_ID);
-  const [thinking, setThinking] = useState(true);
-  const [autoApprove, setAutoApprove] = useState<'always' | 'never' | 'prompt'>('always');
+  const [responseMode, setResponseMode] = useState<'planned' | 'direct'>('planned');
+  const [executionPolicy, setExecutionPolicy] = useState<'auto' | 'confirm' | 'readonly'>('auto');
   // 球球 review 2026-08-16 追问:选的是 agent,不是 model
   const [agentId, setAgentId] = useState<string>('');
   const [managerAgentId, setManagerAgentId] = useState<string>('');
@@ -363,8 +363,8 @@ export function ChatInputBox({ company, onCreated }: {
       workflowId,
       agentId,
       managerAgentId,
-      thinking,
-      autoApprove,
+      responseMode,
+      executionPolicy,
       attachments,
     });
     setCreating(true);
@@ -601,20 +601,20 @@ export function ChatInputBox({ company, onCreated }: {
           </div>
 
           <Select
-            title="始终授权:危险工具直接跑 / 每次询问:MVP 简化为 always 跑+文案说明 / 从不授权:危险工具会被 runtime 拒绝(AgentRuntime.DANGEROUS_TOOLS)"
-            value={autoApprove}
+            title="执行策略决定项目创建后的默认权限策略"
+            value={executionPolicy}
             onChange={(value) => {
-              if (value === 'always' || value === 'prompt' || value === 'never') {
-                setAutoApprove(value);
+              if (value === 'auto' || value === 'confirm' || value === 'readonly') {
+                setExecutionPolicy(value);
               }
             }}
             options={[
-              { value: 'always', label: '始终授权' },
-              { value: 'prompt', label: '每次询问' },
-              { value: 'never', label: '从不授权' },
+              { value: 'auto', label: '自动执行' },
+              { value: 'confirm', label: '执行前确认' },
+              { value: 'readonly', label: '只读规划' },
             ]}
             size="sm"
-            wrapperStyle={{ width: 108 }}
+            wrapperStyle={{ width: 120 }}
             style={{
               height: 28,
               padding: '0 24px 0 10px',
@@ -628,8 +628,10 @@ export function ChatInputBox({ company, onCreated }: {
 
           <button
             type="button"
-            onClick={() => setThinking(t => !t)}
-            title="思考:让 agent 先分步再动手(影响 system prompt)。关掉会注入'直答模式',少废话直接给结论"
+            aria-label="响应风格"
+            aria-pressed={responseMode === 'planned'}
+            onClick={() => setResponseMode(mode => mode === 'planned' ? 'direct' : 'planned')}
+            title="切换响应风格"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -637,8 +639,8 @@ export function ChatInputBox({ company, onCreated }: {
               height: 28,
               padding: '0 10px',
               fontSize: 12,
-              color: thinking ? 'var(--accent-2)' : 'var(--muted)',
-              background: thinking ? 'var(--accent-soft)' : 'var(--canvas)',
+              color: responseMode === 'planned' ? 'var(--accent-2)' : 'var(--text-2)',
+              background: responseMode === 'planned' ? 'var(--accent-soft)' : 'var(--canvas)',
               border: '1px solid var(--line)',
               borderRadius: 6,
               cursor: 'pointer',
@@ -646,7 +648,7 @@ export function ChatInputBox({ company, onCreated }: {
             }}
           >
             <Brain size={13} strokeWidth={1.75} />
-            思考
+            {responseMode === 'planned' ? '先规划再执行' : '直接执行'}
           </button>
         </div>
 

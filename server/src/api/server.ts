@@ -26,7 +26,11 @@ import { CustomToolRepo, type CustomToolType } from '../store/customTools.js';
 import { reloadCustomTools, testCustomTool } from '../agent/customTools.js';
 import { discoverCliModels } from '../agent/cliModels.js';
 import { discoverInstalledClis } from '../agent/cliDiscovery.js';
-import { parseConnectorId } from '../execution/model.js';
+import {
+  parseConnectorId,
+  type ExecutionPermission,
+  type PermissionDecision,
+} from '../execution/model.js';
 import { validateAgentRequiredFields } from './agentValidation.js';
 import { validateProjectDir } from './projectDirectory.js';
 import {
@@ -81,6 +85,109 @@ export interface ServerDeps {
 export interface ServerListenOptions {
   host?: string;
   port?: number;
+}
+
+type ExecutionPolicy = 'auto' | 'confirm' | 'readonly';
+type ResponseMode = 'planned' | 'direct';
+
+function parseExecutionPolicy(value: unknown): ExecutionPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'auto' || value === 'confirm' || value === 'readonly') {
+    return value;
+  }
+  throw new Error('executionPolicy 仅支持 auto、confirm 或 readonly');
+}
+
+function parseResponseMode(value: unknown): ResponseMode | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'planned' || value === 'direct') return value;
+  throw new Error('responseMode 仅支持 planned 或 direct');
+}
+
+function legacyAutoApproveToExecutionPolicy(value: unknown): ExecutionPolicy | undefined {
+  if (value === 'always') return 'auto';
+  if (value === 'prompt') return 'confirm';
+  if (value === 'never') return 'readonly';
+  return undefined;
+}
+
+function executionPolicyEntries(policy: ExecutionPolicy): Array<{
+  permission: ExecutionPermission;
+  decision: PermissionDecision;
+}> {
+  if (policy === 'readonly') {
+    return [
+      { permission: 'workspace.read', decision: 'allow' },
+      { permission: 'git.inspect', decision: 'allow' },
+      { permission: 'workspace.write', decision: 'deny' },
+      { permission: 'workspace.delete', decision: 'deny' },
+      { permission: 'command.verify', decision: 'deny' },
+      { permission: 'command.general', decision: 'deny' },
+      { permission: 'command.installDependencies', decision: 'deny' },
+      { permission: 'command.longRunning', decision: 'deny' },
+      { permission: 'git.commitManagedBranch', decision: 'deny' },
+      { permission: 'network.harness', decision: 'deny' },
+      { permission: 'network.general', decision: 'deny' },
+      { permission: 'workspace.readOutside', decision: 'deny' },
+      { permission: 'workspace.writeOutside', decision: 'deny' },
+      { permission: 'workspace.sensitiveRead', decision: 'deny' },
+      { permission: 'command.systemMutation', decision: 'deny' },
+      { permission: 'git.modifyCurrentBranch', decision: 'deny' },
+      { permission: 'git.destructive', decision: 'deny' },
+      { permission: 'git.historyRewrite', decision: 'deny' },
+      { permission: 'git.remoteWrite', decision: 'deny' },
+      { permission: 'git.remoteConfig', decision: 'deny' },
+      { permission: 'git.merge', decision: 'deny' },
+    ];
+  }
+  if (policy === 'confirm') {
+    return [
+      { permission: 'workspace.read', decision: 'allow' },
+      { permission: 'git.inspect', decision: 'allow' },
+      { permission: 'workspace.write', decision: 'ask' },
+      { permission: 'workspace.delete', decision: 'ask' },
+      { permission: 'command.verify', decision: 'ask' },
+      { permission: 'command.general', decision: 'ask' },
+      { permission: 'command.installDependencies', decision: 'ask' },
+      { permission: 'command.longRunning', decision: 'ask' },
+      { permission: 'git.commitManagedBranch', decision: 'ask' },
+      { permission: 'network.harness', decision: 'ask' },
+      { permission: 'network.general', decision: 'ask' },
+      { permission: 'workspace.readOutside', decision: 'deny' },
+      { permission: 'workspace.writeOutside', decision: 'deny' },
+      { permission: 'workspace.sensitiveRead', decision: 'deny' },
+      { permission: 'command.systemMutation', decision: 'deny' },
+      { permission: 'git.modifyCurrentBranch', decision: 'deny' },
+      { permission: 'git.destructive', decision: 'deny' },
+      { permission: 'git.historyRewrite', decision: 'deny' },
+      { permission: 'git.remoteWrite', decision: 'deny' },
+      { permission: 'git.remoteConfig', decision: 'deny' },
+      { permission: 'git.merge', decision: 'deny' },
+    ];
+  }
+  return [
+    { permission: 'workspace.read', decision: 'allow' },
+    { permission: 'workspace.write', decision: 'allow' },
+    { permission: 'workspace.delete', decision: 'deny' },
+    { permission: 'command.verify', decision: 'allow' },
+    { permission: 'command.general', decision: 'allow' },
+    { permission: 'command.installDependencies', decision: 'ask' },
+    { permission: 'command.longRunning', decision: 'ask' },
+    { permission: 'git.inspect', decision: 'allow' },
+    { permission: 'git.commitManagedBranch', decision: 'allow' },
+    { permission: 'network.harness', decision: 'allow' },
+    { permission: 'network.general', decision: 'deny' },
+    { permission: 'workspace.readOutside', decision: 'deny' },
+    { permission: 'workspace.writeOutside', decision: 'deny' },
+    { permission: 'workspace.sensitiveRead', decision: 'deny' },
+    { permission: 'command.systemMutation', decision: 'deny' },
+    { permission: 'git.modifyCurrentBranch', decision: 'deny' },
+    { permission: 'git.destructive', decision: 'deny' },
+    { permission: 'git.historyRewrite', decision: 'deny' },
+    { permission: 'git.remoteWrite', decision: 'deny' },
+    { permission: 'git.remoteConfig', decision: 'deny' },
+    { permission: 'git.merge', decision: 'deny' },
+  ];
 }
 
 function publicManagerTask(task: Task): Omit<
@@ -1924,6 +2031,8 @@ export async function createServer(deps: ServerDeps, options: ServerListenOption
         workflowId?: string;
       thinking?: boolean;
       autoApprove?: 'always' | 'never' | 'prompt';
+      responseMode?: 'planned' | 'direct';
+      executionPolicy?: 'auto' | 'confirm' | 'readonly';
       initialMessage?: string;
       attachments?: ProjectAttachmentPayload[];
       initialTasks?: Array<{ phase: string; dept: string; title: string; prompt: string; assignee: string }>;
@@ -1952,6 +2061,19 @@ export async function createServer(deps: ServerDeps, options: ServerListenOption
       return reply.code(400).send({
         error: 'autoApprove 仅支持 always、never 或 prompt',
       });
+    }
+    let responseMode: ResponseMode | undefined;
+    let executionPolicy: ExecutionPolicy | undefined;
+    try {
+      responseMode = parseResponseMode(body.responseMode)
+        ?? (typeof body.thinking === 'boolean'
+          ? body.thinking ? 'planned' : 'direct'
+          : undefined);
+      executionPolicy = parseExecutionPolicy(body.executionPolicy)
+        ?? legacyAutoApproveToExecutionPolicy(body.autoApprove);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return reply.code(400).send({ error: message });
     }
     if (
       body.mode !== undefined
@@ -2087,12 +2209,21 @@ export async function createServer(deps: ServerDeps, options: ServerListenOption
       projectOwnerAgentId: ownerAgentId,
       ...(workflow ? { workflow } : {}),
       projectDir: validatedDir,
-      thinking: body.thinking,
-      autoApprove: body.autoApprove,
+      responseMode,
+      executionPolicy,
+      ...(body.responseMode === undefined ? { thinking: body.thinking } : {}),
+      ...(body.executionPolicy === undefined ? { autoApprove: body.autoApprove } : {}),
       ...(initialMessage ? { initialMessage } : {}),
       ...(initialInputFiles ? { initialInputFiles } : {}),
       initialTasks: body.initialTasks,
     });
+    if (executionPolicy && deps.repositoryExecution) {
+      deps.repositoryExecution.permissionPolicies.upsertMany(
+        'project',
+        project.id,
+        executionPolicyEntries(executionPolicy),
+      );
+    }
     if (projectMode === 'manager' && validatedDir && deps.repositoryExecution) {
       try {
         await deps.repositoryExecution.repositoryManager.bindProject(

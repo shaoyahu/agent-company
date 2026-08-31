@@ -774,18 +774,12 @@ export const api = {
     workflowId?: string;
     llmId?: string;          // (deprecated) — 改用 agentId
     initialTasks?: any[];
-    /**
-     * 球球 review 2026-08-16:ChatInputBox 思考开关真接 — 存到 project.metadata.thinking
-     * server 端 AgentRuntime.buildSystemPrompt 会读这个值,影响 LLM 是否做 CoT
-     */
+    /** @deprecated 改用 responseMode。 */
     thinking?: boolean;
-    /**
-     * 球球 review 2026-08-16:ChatInputBox 授权开关真接 — 存到 project.metadata.autoApprove
-     * 'always' = 危险工具(bash/write/edit/web_fetch)直接跑
-     * 'never'  = 危险工具直接返"老板拒绝"错误
-     * 'prompt' = MVP 简化为 always 跑,文案说明
-     */
+    /** @deprecated 改用 executionPolicy。 */
     autoApprove?: 'always' | 'never' | 'prompt';
+    responseMode?: 'planned' | 'direct';
+    executionPolicy?: 'auto' | 'confirm' | 'readonly';
     attachments?: Array<{ name: string; size: number; contentBase64: string }>;
   }) => http('POST', '/projects', data) as Promise<Project>,
     workflows: () =>

@@ -177,8 +177,8 @@ test('api.createProject 主理人模式提交 managerAgentId 且不混入其他�
     projectDir: '/tmp/manager-project',
     mode: 'manager',
     managerAgentId: 'manager-1',
-    thinking: false,
-    autoApprove: 'prompt',
+    responseMode: 'direct',
+    executionPolicy: 'confirm',
     attachments: [
       { name: '需求.txt', size: 3, contentBase64: 'eHl6' },
     ],
@@ -193,8 +193,8 @@ test('api.createProject 主理人模式提交 managerAgentId 且不混入其他�
     projectDir: '/tmp/manager-project',
     mode: 'manager',
     managerAgentId: 'manager-1',
-    thinking: false,
-    autoApprove: 'prompt',
+    responseMode: 'direct',
+    executionPolicy: 'confirm',
     attachments: [
       { name: '需求.txt', size: 3, contentBase64: 'eHl6' },
     ],

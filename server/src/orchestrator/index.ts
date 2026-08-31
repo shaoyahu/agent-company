@@ -307,6 +307,8 @@ export class Orchestrator {
     projectDir?: string;
     thinking?: boolean;
     autoApprove?: 'always' | 'never' | 'prompt';
+    responseMode?: 'planned' | 'direct';
+    executionPolicy?: 'auto' | 'confirm' | 'readonly';
     initialMessage?: string;
     initialInputFiles?: string[];
     initialTasks?: Array<{ phase: string; dept: string; title: string; prompt: string; assignee: string }>;
@@ -378,6 +380,8 @@ export class Orchestrator {
     const commonMetadata = {
       ...(opts.projectOwnerAgentId ? { projectOwnerAgentId: opts.projectOwnerAgentId } : {}),
       ...(opts.projectDir ? { projectDir: opts.projectDir } : {}),
+      ...(opts.responseMode ? { responseMode: opts.responseMode } : {}),
+      ...(opts.executionPolicy ? { executionPolicy: opts.executionPolicy } : {}),
       ...(typeof opts.thinking === 'boolean' ? { thinking: opts.thinking } : {}),
       ...(opts.autoApprove ? { autoApprove: opts.autoApprove } : {}),
     };
@@ -1999,13 +2003,25 @@ export class Orchestrator {
     }
     const projectDir = this.projectDirectory(task.projectId);
     this.log('info', `▶️  执行任务 ${task.id} by ${agent.id}: ${task.title}`);
-    // 球球 review 2026-08-16:thinking / autoApprove 从 project metadata 读,透传到 AgentRuntime
+    // responseMode / executionPolicy 是新字段；thinking / autoApprove 仅用于旧项目兼容。
     const project = this.projectRepo.get(task.projectId);
     const managerTask = project?.metadata.mode === 'manager';
     if (managerTask) this.privateAgentTaskIds.add(task.id);
+    const responseMode = project?.metadata?.responseMode;
+    const executionPolicy = project?.metadata?.executionPolicy;
     const opts: AgentRuntimeOptions = {
-      thinking: project?.metadata?.thinking !== false,  // 默认 true
-      autoApprove: (project?.metadata?.autoApprove as 'always' | 'never' | 'prompt' | undefined) ?? 'always',
+      thinking: responseMode === 'direct'
+        ? false
+        : responseMode === 'planned'
+          ? true
+          : project?.metadata?.thinking !== false,
+      autoApprove: executionPolicy === 'readonly'
+        ? 'never'
+        : executionPolicy === 'confirm'
+          ? 'prompt'
+          : executionPolicy === 'auto'
+            ? 'always'
+            : (project?.metadata?.autoApprove as 'always' | 'never' | 'prompt' | undefined) ?? 'always',
       suppressProjectMessages: managerTask,
       managerTask,
       ...(project && this.authorizerFactory
