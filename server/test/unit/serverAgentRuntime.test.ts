@@ -15,7 +15,12 @@ import { ConversationRepo } from '../../src/store/conversations.js';
 import { getDB } from '../../src/store/db.js';
 import { AgentRepo, DepartmentRepo } from '../../src/store/org.js';
 import { cleanupDB, freshDB, truncateAll } from '../helpers/db.js';
-
+import { ProjectRepo } from '../../src/store/repository.js';
+import { createExecutionRuntime } from '../../src/execution/runtime.js';
+import {
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
 interface PendingCall {
   systemPrompt: string;
   resolve(response: ChatResponse): void;
@@ -513,3 +518,5 @@ test('WebSocket 广播三类会话事件，达到消息上限后额外广播会�
     await server.app.close();
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

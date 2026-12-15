@@ -114,3 +114,5 @@ test('ChatInputBox operation panel keeps directory controls in the toolbelt', ()
   assert.match(source, /chat-input-box__folder-trigger/);
   assert.match(dashboardCss, /\.chat-input-box__folder-trigger:hover/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

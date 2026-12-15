@@ -726,3 +726,248 @@ test('getDBPath 返回当前打开的 DB 绝对路径', () => {
     cleanup(dir, path);
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('执行权限表和交付物扩展列可重复初始化', () => {
+  const { dir, path } = freshTmp();
+  try {
+    getDB(path);
+    closeDB();
+    const db = getDB(path);
+    const tables = new Set(
+      (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{
+        name: string;
+      }>).map((row) => row.name),
+    );
+    for (const table of [
+      'repository_bindings',
+      'execution_runs',
+      'permission_policies',
+      'approval_requests',
+      'execution_events',
+    ]) {
+      assert.equal(tables.has(table), true, `缺表 ${table}`);
+    }
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(deliverables)`).all() as Array<{ name: string }>)
+        .map((row) => row.name),
+    );
+    for (const col of [
+      'execution_run_id',
+      'workflow_node_output_id',
+      'size_bytes',
+      'sha256',
+    ]) {
+      assert.equal(cols.has(col), true, `deliverables 缺列 ${col}`);
+    }
+  } finally {
+    cleanup(dir, path);
+  }
+})
+
+test('旧 execution_runs 表幂等迁移清理状态列并保留旧行', () => {
+  const { dir, path } = freshTmp();
+  try {
+    const legacy = new Database(path);
+    legacy.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        boss TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE repository_bindings (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL UNIQUE,
+        repository_root TEXT NOT NULL,
+        repository_identity TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE execution_runs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        workflow_node_id TEXT,
+        agent_id TEXT NOT NULL,
+        executor_id TEXT NOT NULL,
+        repository_binding_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        base_commit TEXT NOT NULL,
+        managed_branch TEXT NOT NULL UNIQUE,
+        worktree_path TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        permission_snapshot TEXT NOT NULL,
+        review_status TEXT NOT NULL DEFAULT 'pending',
+        started_at INTEGER,
+        completed_at INTEGER,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO projects (
+        id, title, boss, status, phase, metadata, created_at, updated_at
+      ) VALUES ('p1', '旧项目', '球球', 'dev', 'dev', '{}', 1, 1);
+      INSERT INTO repository_bindings (
+        id, project_id, repository_root, repository_identity, created_at, updated_at
+      ) VALUES ('binding-1', 'p1', '/tmp/repository', 'identity', 1, 1);
+      INSERT INTO execution_runs (
+        id, project_id, agent_id, executor_id, repository_binding_id,
+        idempotency_key, base_commit, managed_branch, worktree_path, status,
+        permission_snapshot, review_status, created_at, updated_at
+      ) VALUES (
+        'run-1', 'p1', 'agent-1', 'executor-1', 'binding-1',
+        'key-1', 'abc123', 'agent/p1/run-1', '/tmp/worktrees/p1/run-1',
+        'completed', '{}', 'discarded', 1, 1
+      );
+    `);
+    legacy.close();
+
+    const db = getDB(path);
+    const columns = new Map(
+      (db.prepare(`PRAGMA table_info(execution_runs)`).all() as Array<{
+        name: string;
+        dflt_value: string | null;
+      }>).map((column) => [column.name, column]),
+    );
+    assert.equal(columns.get('cleanup_status')?.dflt_value, "'pending'");
+    assert.equal(columns.has('cleanup_branch_head'), true);
+    assert.equal(columns.has('cleanup_owner'), true);
+    assert.equal(columns.has('cleanup_lease_until'), true);
+    assert.deepEqual(
+      db.prepare(
+        `SELECT cleanup_status, cleanup_branch_head,
+                cleanup_owner, cleanup_lease_until
+         FROM execution_runs WHERE id = 'run-1'`,
+      ).get(),
+      {
+        cleanup_status: 'pending',
+        cleanup_branch_head: null,
+        cleanup_owner: null,
+        cleanup_lease_until: null,
+      },
+    );
+
+    closeDB();
+    const reopened = getDB(path);
+    assert.deepEqual(
+      reopened.prepare(
+        `SELECT cleanup_status, cleanup_branch_head,
+                cleanup_owner, cleanup_lease_until
+         FROM execution_runs WHERE id = 'run-1'`,
+      ).get(),
+      {
+        cleanup_status: 'pending',
+        cleanup_branch_head: null,
+        cleanup_owner: null,
+        cleanup_lease_until: null,
+      },
+    );
+  } finally {
+    cleanup(dir, path);
+  }
+})
+
+test('执行表外键动作完整且实际执行级联和限制删除', () => {
+  const { dir, path } = freshTmp();
+  try {
+    const db = getDB(path);
+    const foreignKeys = (table: string) => db
+      .prepare(`PRAGMA foreign_key_list(${table})`)
+      .all() as Array<{
+        table: string;
+        from: string;
+        to: string;
+        on_delete: string;
+      }>;
+    assert.ok(foreignKeys('repository_bindings').some((fk) =>
+      fk.table === 'projects'
+      && fk.from === 'project_id'
+      && fk.to === 'id'
+      && fk.on_delete === 'CASCADE'));
+    assert.ok(foreignKeys('execution_runs').some((fk) =>
+      fk.table === 'projects'
+      && fk.from === 'project_id'
+      && fk.to === 'id'
+      && fk.on_delete === 'CASCADE'));
+    assert.ok(foreignKeys('execution_runs').some((fk) =>
+      fk.table === 'repository_bindings'
+      && fk.from === 'repository_binding_id'
+      && fk.to === 'id'
+      && fk.on_delete === 'RESTRICT'));
+    for (const table of ['approval_requests', 'execution_events']) {
+      assert.ok(foreignKeys(table).some((fk) =>
+        fk.table === 'execution_runs'
+        && fk.from === 'execution_run_id'
+        && fk.to === 'id'
+        && fk.on_delete === 'CASCADE'));
+    }
+
+    db.prepare(
+      `INSERT INTO projects (
+        id, title, boss, status, phase, metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('p1', '项目', '球球', 'dev', 'dev', '{}', 1, 1);
+    db.prepare(
+      `INSERT INTO repository_bindings (
+        id, project_id, repository_root, repository_identity, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run('binding-1', 'p1', '/tmp/repository', 'identity', 1, 1);
+    db.prepare(
+      `INSERT INTO execution_runs (
+        id, project_id, agent_id, executor_id, repository_binding_id,
+        idempotency_key, base_commit, managed_branch, worktree_path, status,
+        permission_snapshot, review_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'run-1',
+      'p1',
+      'agent-1',
+      'executor-1',
+      'binding-1',
+      'key-1',
+      'abc123',
+      'agent/p1/run-1',
+      '/tmp/worktrees/p1/run-1',
+      'created',
+      '{}',
+      'pending',
+      1,
+      1,
+    );
+    db.prepare(
+      `INSERT INTO approval_requests (
+        id, execution_run_id, permission, operation, expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('approval-1', 'run-1', 'workspace.write', '{}', 2, 1, 1);
+    db.prepare(
+      `INSERT INTO execution_events (
+        id, execution_run_id, sequence, type, payload, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run('event-1', 'run-1', 1, 'started', '{}', 1);
+
+    assert.throws(
+      () => db.prepare(`DELETE FROM repository_bindings WHERE id = ?`).run('binding-1'),
+      /FOREIGN KEY constraint failed/,
+    );
+    db.prepare(`DELETE FROM execution_runs WHERE id = ?`).run('run-1');
+    assert.equal(
+      (db.prepare(`SELECT COUNT(*) AS count FROM approval_requests`).get() as { count: number }).count,
+      0,
+    );
+    assert.equal(
+      (db.prepare(`SELECT COUNT(*) AS count FROM execution_events`).get() as { count: number }).count,
+      0,
+    );
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run('p1');
+    assert.equal(
+      (db.prepare(`SELECT COUNT(*) AS count FROM repository_bindings`).get() as { count: number }).count,
+      0,
+    );
+  } finally {
+    cleanup(dir, path);
+  }
+})

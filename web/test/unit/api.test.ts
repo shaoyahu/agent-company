@@ -21,10 +21,55 @@ beforeEach(() => {
   origFetch = globalThis.fetch;
   captured = [];
   globalThis.fetch = (async (url: any, init?: any) => {
-    captured.push({ url: String(url), method: init?.method ?? 'GET', init });
-    const body = String(url).includes('/projects/')
-      ? { project: null, tasks: [], messages: [], workflowNodeOutputs: [] }
-      : { ok: true, data: null };
+    const requestUrl = String(url);
+    const method = init?.method ?? 'GET';
+    captured.push({ url: requestUrl, method, init });
+    const run = {
+      id: 'run/1',
+      projectId: 'p/1',
+      agentId: 'agent-1',
+      executorId: 'executor-1',
+      baseCommit: 'a'.repeat(40),
+      managedBranch: 'agent/p1/run-1',
+      status: 'completed',
+      reviewStatus: 'pending',
+      cleanupStatus: 'pending',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const approval = {
+      id: 'approval/1',
+      executionRunId: 'run/1',
+      agentId: 'agent-1',
+      executorId: 'executor-1',
+      scope: { type: 'run', id: 'run/1' },
+      permission: 'workspace.delete',
+      operation: {},
+      enforcement: 'audited',
+      status: 'resolved',
+      decision: 'allow',
+      expiresAt: 10,
+      resolvedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    let body: unknown = { ok: true, data: null };
+    if (requestUrl.endsWith('/projects/p%2F1/executions')) {
+      body = { executions: [] };
+    } else if (requestUrl.includes('/executions/run%2F1/events')) {
+      body = { events: [], afterSequence: 0, limit: 200 };
+    } else if (
+      requestUrl.endsWith('/executions/run%2F1')
+      && method === 'GET'
+    ) {
+      body = { execution: run, approvals: [], artifacts: [] };
+    } else if (requestUrl.includes('/approvals/')) {
+      body = { approval };
+    } else if (requestUrl.includes('/executions/run%2F1')) {
+      body = { execution: run };
+    } else if (requestUrl.includes('/projects/')) {
+      body = { project: null, tasks: [], messages: [], workflowNodeOutputs: [] };
+    }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }) as typeof globalThis.fetch;
 });
@@ -700,3 +745,128 @@ test('api.resetData → POST /api/data/reset + 确认 token', async () => {
   assert.equal(c.method, 'POST');
   assert.ok(String(c.init?.body).includes('RESET_AGENT_COMPANY'));
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('WorkflowNodeOutput 类型显式包含 controlResult', () => {
+  assert.match(
+    clientSource,
+    /export type WorkflowNodeControlResult[\s\S]*controlResult\?: WorkflowNodeControlResult;/,
+  );
+})
+
+test('仓库、权限、运行和授权 API method/path 与 Server 一一对应且编码参数', async () => {
+  await api.repository('p/1');
+  await api.bindRepository('p/1', { path: '/tmp/repo' });
+  await api.unbindRepository('p/1');
+  await api.executionPermissions('p/1');
+  await api.updateExecutionPermissions('p/1', { 'workspace.delete': 'ask' });
+  await api.executions('p/1');
+  await api.execution('run/1');
+  await api.executionEvents('run/1', { afterSequence: 0, limit: 200 });
+  await api.cancelExecution('run/1');
+  await api.resolveApproval('run/1', 'approval/1', 'allow');
+  await api.reviewExecution('run/1', 'accept');
+  await api.discardExecution('run/1');
+
+  assert.deepEqual(
+    captured.map((item) => [
+      item.method,
+      item.url,
+      item.init?.body === undefined ? undefined : JSON.parse(String(item.init.body)),
+    ]),
+    [
+      ['GET', '/api/projects/p%2F1/repository', undefined],
+      ['PUT', '/api/projects/p%2F1/repository', { path: '/tmp/repo' }],
+      ['DELETE', '/api/projects/p%2F1/repository', undefined],
+      ['GET', '/api/projects/p%2F1/execution-permissions', undefined],
+      ['PUT', '/api/projects/p%2F1/execution-permissions', {
+        permissions: { 'workspace.delete': 'ask' },
+      }],
+      ['GET', '/api/projects/p%2F1/executions', undefined],
+      ['GET', '/api/executions/run%2F1', undefined],
+      ['GET', '/api/executions/run%2F1/events?afterSequence=0&limit=200', undefined],
+      ['POST', '/api/executions/run%2F1/cancel', {}],
+      ['POST', '/api/executions/run%2F1/approvals/approval%2F1/resolve', {
+        decision: 'allow',
+      }],
+      ['POST', '/api/executions/run%2F1/review', { decision: 'accept' }],
+      ['POST', '/api/executions/run%2F1/discard', {}],
+    ],
+  );
+})
+
+test('仓库与权限 API 返回显式锁定、enabled、capabilities 和 unavailable 字段', async () => {
+  const responses = [
+    {
+      repository: {
+        id: 'binding-1',
+        projectId: 'p1',
+        repositoryRoot: '/repo',
+        repositoryIdentity: 'identity',
+        branch: 'main',
+        head: 'a'.repeat(40),
+        dirty: false,
+        lockedByExecutions: true,
+        executionCount: 2,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    },
+    {
+      enabled: true,
+      permissions: {
+        'workspace.read': 'allow',
+        'connector.invoke:http-tool': 'deny',
+      },
+      availablePermissions: [
+        'connector.invoke:http-tool',
+        'workspace.read',
+      ],
+      capabilities: {
+        'connector.invoke:http-tool': {
+          enforcement: 'enforced',
+          supportsAsk: false,
+        },
+        'workspace.read': {
+          enforcement: 'audited',
+          supportsAsk: true,
+        },
+      },
+      unavailableConnectors: [{ id: 'legacy.tool', name: '旧工具' }],
+    },
+  ];
+  globalThis.fetch = (async () => new Response(
+    JSON.stringify(responses.shift()),
+    {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    },
+  )) as typeof globalThis.fetch;
+
+  const repository = await api.repository('p1');
+  const permissions = await api.executionPermissions('p1');
+
+  assert.equal(repository.repository?.lockedByExecutions, true);
+  assert.equal(repository.repository?.executionCount, 2);
+  assert.deepEqual(permissions.availablePermissions, [
+    'connector.invoke:http-tool',
+    'workspace.read',
+  ]);
+  assert.equal(
+    permissions.capabilities['connector.invoke:http-tool']?.enforcement,
+    'enforced',
+  );
+  assert.equal(
+    permissions.capabilities['connector.invoke:http-tool']?.supportsAsk,
+    false,
+  );
+  assert.deepEqual(permissions.unavailableConnectors, [
+    { id: 'legacy.tool', name: '旧工具' },
+  ]);
+})
+
+test('api.upsertAgent → POST /api/agents', async () => {
+  await api.upsertAgent({ id: 'a1', department: 'dev', role: 'worker', llm: 'p1' });
+  assert.equal(captured[0]!.url, '/api/agents');
+  assert.equal(captured[0]!.method, 'POST');
+})

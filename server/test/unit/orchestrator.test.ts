@@ -23,7 +23,18 @@ import type {
 import { ExecutionAlreadyRunningError } from '../../src/execution/executionService.js';
 import type { AgentRuntimeExecutionDependencies } from '../../src/agent/runtime.js';
 import type { WorkflowGraph } from '../../src/workflows/model.js';
-
+import { execFileSync } from 'node:child_process';
+import { createExecutionRuntime } from '../../src/execution/runtime.js';
+import { CustomToolRepo } from '../../src/store/customTools.js';
+import { DeliverableRepo, TaskRepo } from '../../src/store/repository.js';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 let dbDir: string;
 let dbPath: string;
 let companyRoot: string;
@@ -406,13 +417,14 @@ async function completeCurrentTask(
   orchestrator: Orchestrator,
   projectId: string,
   outputSummary: string,
+  outputFiles: string[] = [],
 ) {
   const task = new TaskRepo()
     .listByProject(projectId)
     .find((item) => item.status === 'pending' || item.status === 'running');
   assert.ok(task, '缺少当前阶段任务');
   new TaskRepo().recordResult(task.id, {
-    outputFiles: [],
+    outputFiles,
     outputSummary,
     inputTokens: 0,
     outputTokens: 0,
@@ -1389,3 +1401,642 @@ test('createProject:不可用 Agent 返回中文错误', async () => {
     /阶段节点“build”引用的 Agent “missing-agent”不存在或未启用/,
   );
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('tick:阶段节点持久化 Artifact ID 并向下游注入有界摘要', async () => {
+  const { orchestrator } = makeOrchestrator();
+  holdNewTasks(orchestrator);
+  const project = await orchestrator.createProject({
+    title: 'Artifact 下游输入项目',
+    boss: '球球',
+    workflow: workflow('artifact-flow', 'Artifact 流程', {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        stage('build', '研发实现'),
+        stage('qa', '质量验证', 'a-dev', ['build']),
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-build', source: 'start', target: 'build', type: 'default' },
+        { id: 'build-qa', source: 'build', target: 'qa', type: 'default' },
+        { id: 'qa-end', source: 'qa', target: 'end', type: 'default' },
+      ],
+    }),
+  });
+  const artifacts = new DeliverableRepo();
+  artifacts.create({
+    id: 'diff-1',
+    projectId: project.id,
+    type: 'git_diff',
+    path: 'projects/p1/artifacts/run-1/git.diff',
+    sizeBytes: 1_024,
+    metadata: {},
+  });
+  artifacts.create({
+    id: 'test-1',
+    projectId: project.id,
+    type: 'test_report',
+    path: 'projects/p1/artifacts/run-1/test-report.json',
+    sizeBytes: 256,
+    metadata: { status: 'passed' },
+  });
+  await orchestrator.tick(project.id);
+
+  await completeCurrentTask(
+    orchestrator,
+    project.id,
+    '实现完成',
+    ['artifact:diff-1', 'artifact:test-1'],
+  );
+
+  const buildOutput = new WorkflowNodeOutputRepo()
+    .listByProject(project.id)
+    .find((item) => item.workflowNodeId === 'build');
+  const qaTask = new TaskRepo()
+    .listByProject(project.id)
+    .find((item) => item.workflowNodeId === 'qa');
+  assert.deepEqual(buildOutput?.outputArtifactIds, ['diff-1', 'test-1']);
+  assert.match(qaTask?.prompt ?? '', /【代码变更】/);
+  assert.match(qaTask?.prompt ?? '', /Artifact: git_diff/);
+  assert.match(qaTask?.prompt ?? '', /【测试报告】/);
+  assert.match(qaTask?.prompt ?? '', /状态: 通过/);
+  assert.ok((qaTask?.prompt.length ?? 0) < 8_000);
+  assert.doesNotMatch(qaTask?.prompt ?? '', /diff --git/);
+})
+
+test('tick:development 验证失败证据进入 QA 和 loop_end 后触发返工', async () => {
+  const { orchestrator } = makeOrchestrator([
+    '验证失败，需要返工\n[[循环: 继续]]',
+  ]);
+  holdNewTasks(orchestrator);
+  const project = await orchestrator.createProject({
+    title: '验证失败返工项目',
+    boss: '球球',
+    workflow: DEFAULT_WORKFLOW,
+  });
+  await orchestrator.tick(project.id);
+  await completeCurrentTask(orchestrator, project.id, '需求输出');
+  await completeCurrentTask(orchestrator, project.id, '方案输出');
+
+  const development = new TaskRepo()
+    .listByProject(project.id)
+    .find((task) => task.workflowNodeId === 'development');
+  assert.ok(development);
+  new DeliverableRepo().create({
+    id: 'failed-test-report',
+    projectId: project.id,
+    taskId: development.id,
+    type: 'test_report',
+    path: 'projects/p1/artifacts/run-failed/test-report.json',
+    metadata: {
+      status: 'failed',
+      failureSummary: '单元测试失败 1 项',
+    },
+  });
+  new TaskRepo().recordResult(development.id, {
+    outputFiles: ['artifact:failed-test-report'],
+    outputSummary: '验证失败：单元测试失败 1 项',
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 1,
+    error: '验证命令失败',
+  });
+
+  await orchestrator.tick(project.id);
+  const qa = new TaskRepo()
+    .listByProject(project.id)
+    .find((task) => task.workflowNodeId === 'qa' && task.workflowIteration === 0);
+  assert.ok(qa);
+  assert.match(qa.prompt, /验证失败：单元测试失败 1 项/);
+  assert.match(qa.prompt, /Artifact: test_report/);
+  assert.match(qa.prompt, /状态: 失败/);
+
+  await completeCurrentTask(orchestrator, project.id, 'QA 确认验证失败');
+  const rework = new TaskRepo()
+    .listByProject(project.id)
+    .find((task) => task.workflowNodeId === 'development' && task.workflowIteration === 1);
+  assert.ok(rework);
+  assert.match(rework.prompt, /验证失败，需要返工/);
+})
+
+test('tick:多个上游 Artifact 共用 8 个和 4000 字符总预算', async () => {
+  const { orchestrator } = makeOrchestrator();
+  holdNewTasks(orchestrator);
+  const project = await orchestrator.createProject({
+    title: 'Artifact 总预算项目',
+    boss: '球球',
+    workflow: workflow('artifact-budget', 'Artifact 总预算', {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        stage('source-a', '来源 A'),
+        stage('source-b', '来源 B'),
+        stage('qa', '质量验证', 'a-dev', ['source-a', 'source-b']),
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-a', source: 'start', target: 'source-a', type: 'default' },
+        { id: 'a-b', source: 'source-a', target: 'source-b', type: 'default' },
+        { id: 'b-qa', source: 'source-b', target: 'qa', type: 'default' },
+        { id: 'qa-end', source: 'qa', target: 'end', type: 'default' },
+      ],
+    }),
+  });
+  const artifacts = new DeliverableRepo();
+  const artifactIds = Array.from({ length: 12 }, (_, index) => (
+    `artifact-${index}-${'x'.repeat(500)}`
+  ));
+  for (const [index, id] of artifactIds.entries()) {
+    artifacts.create({
+      id,
+      projectId: project.id,
+      type: index % 2 === 0 ? 'git_diff' : 'test_report',
+      path: `projects/p1/artifacts/run-${index}/${'p'.repeat(280)}`,
+      metadata: index % 2 === 0
+        ? { changedFileCount: index + 1, additions: index + 2, deletions: index + 3 }
+        : { status: 'failed' },
+    });
+  }
+  await orchestrator.tick(project.id);
+  await completeCurrentTask(
+    orchestrator,
+    project.id,
+    '来源 A 输出',
+    artifactIds.slice(0, 6).map((id) => `artifact:${id}`),
+  );
+  await completeCurrentTask(
+    orchestrator,
+    project.id,
+    '来源 B 输出',
+    artifactIds.slice(6).map((id) => `artifact:${id}`),
+  );
+
+  const qa = new TaskRepo()
+    .listByProject(project.id)
+    .find((task) => task.workflowNodeId === 'qa');
+  assert.ok(qa);
+  const artifactCount = (qa.prompt.match(/Artifact: /g) ?? []).length;
+  assert.ok(artifactCount > 0 && artifactCount <= 8);
+  assert.doesNotMatch(qa.prompt, new RegExp(artifactIds[8]!));
+  assert.ok(qa.prompt.length <= 4_500, `prompt 长度 ${qa.prompt.length} 超出总预算`);
+  assert.match(qa.prompt, /文件数: 1，新增: 2，删除: 3/);
+})
+
+test('executeTask:通过 authorizer factory 为 Runtime 注入任务级授权器', async () => {
+  const registry = new LLMRegistry();
+  const provider = new ScriptedProvider(['未使用']);
+  (registry as any).providers.set('p1', provider);
+  (registry as any).metadata.set('p1', {
+    source: 'test',
+    enabled: true,
+    model: 'test-model',
+    type: 'openai',
+  });
+  const company = makeCompany();
+  const factoryCalls: Array<{
+    projectId: string;
+    taskId: string;
+    agentId: string;
+  }> = [];
+  const authorize = async () => 'allow' as const;
+  const orchestrator = new Orchestrator(
+    registry,
+    company,
+    companyRoot,
+    {},
+    undefined,
+    ({ project, task, agent }) => {
+      factoryCalls.push({
+        projectId: project.id,
+        taskId: task.id,
+        agentId: agent.id,
+      });
+      return authorize;
+    },
+  );
+  const project = await orchestrator.createProject({
+    title: '授权器注入项目',
+    boss: '球球',
+    workflow: makeSingleStageWorkflow(),
+  });
+  const task = new TaskRepo().listByProject(project.id)[0];
+  assert.ok(task);
+  let receivedAuthorize: unknown;
+  (orchestrator as any).agentRuntime.runTask = async (
+    _task: unknown,
+    _agent: unknown,
+    _projectDir: unknown,
+    _channel: unknown,
+    opts: { authorize?: unknown },
+  ) => {
+    receivedAuthorize = opts.authorize;
+    return {
+      taskId: task.id,
+      success: true,
+      outputFiles: [],
+      outputSummary: '完成',
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: 0,
+    };
+  };
+
+  await orchestrator.executeTask(task);
+
+  assert.deepEqual(factoryCalls, [{
+    projectId: project.id,
+    taskId: task.id,
+    agentId: 'a-dev',
+  }]);
+  assert.equal(receivedAuthorize, authorize);
+})
+
+test('tick:运行冲突保持节点运行中，外部胜者完成后成功推进且 attempts 不增', async () => {
+  const { orchestrator } = makeOrchestrator();
+  const project = await orchestrator.createProject({
+    title: '跨进程并发项目',
+    boss: '球球',
+    workflow: makeSingleStageWorkflow(),
+  });
+  const task = new TaskRepo().listByProject(project.id)[0];
+  assert.ok(task);
+  const conflict = new ExecutionAlreadyRunningError({
+    id: 'run-winner',
+    status: 'running',
+  });
+  (orchestrator as any).agentRuntime = {
+    async runTask() {
+      new TaskRepo().updateStatus(task.id, 'running');
+      throw conflict;
+    },
+  };
+
+  const waiting = await orchestrator.tick(project.id);
+  const runningTask = new TaskRepo().get(task.id);
+  const runningOutput = new WorkflowNodeOutputRepo()
+    .listByProject(project.id)
+    .find((output) => output.workflowNodeId === 'build');
+  assert.equal(waiting.status, 'idea');
+  assert.equal(runningTask?.status, 'running');
+  assert.equal(runningTask?.attempts, 0);
+  assert.equal(runningTask?.error, undefined);
+  assert.equal(runningOutput?.status, 'running');
+
+  new TaskRepo().recordResult(task.id, {
+    outputFiles: [],
+    outputSummary: '外部胜者完成',
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 1,
+  }, 0);
+  const completed = await orchestrator.tick(project.id);
+  const completedTask = new TaskRepo().get(task.id);
+  assert.equal(completed.status, 'done');
+  assert.equal(completedTask?.status, 'done');
+  assert.equal(completedTask?.attempts, 0);
+  assert.equal(completedTask?.error, undefined);
+  assert.equal(
+    new WorkflowNodeOutputRepo()
+      .listByProject(project.id)
+      .filter((output) => output.status === 'failed')
+      .length,
+    0,
+  );
+
+  let lateCalls = 0;
+  (orchestrator as any).agentRuntime = {
+    async runTask(staleTask: { status: string }) {
+      lateCalls += 1;
+      assert.equal(staleTask.status, 'pending');
+      return {
+        taskId: task.id,
+        success: true,
+        outputFiles: [],
+        outputSummary: '外部胜者完成',
+        inputTokens: 0,
+        outputTokens: 0,
+        durationMs: 1,
+        executionRunId: 'run-winner',
+        artifactIds: [],
+      };
+    },
+  };
+  await orchestrator.executeTask(task);
+  const afterLateObserver = await orchestrator.tick(project.id);
+
+  assert.equal(lateCalls, 1);
+  assert.equal(afterLateObserver.status, 'done');
+  assert.equal(new TaskRepo().get(task.id)?.status, 'done');
+  assert.equal(new TaskRepo().get(task.id)?.attempts, 0);
+  assert.equal(
+    new WorkflowNodeOutputRepo()
+      .listByProject(project.id)
+      .filter((output) => output.status === 'failed')
+      .length,
+    0,
+  );
+})
+
+test('未绑定仓库的旧项目继续使用 Agent Company 自有项目目录', async () => {
+  const { orchestrator } = makeOrchestrator();
+  const project = await orchestrator.createProject({
+    title: '未绑定旧项目',
+    boss: '球球',
+    workflow: makeSingleStageWorkflow(),
+  });
+  const task = new TaskRepo().listByProject(project.id)[0];
+  assert.ok(task);
+  const calls: string[] = [];
+  (orchestrator as any).agentRuntime.runTask = async (
+    currentTask: { id: string },
+    _agent: unknown,
+    projectDir: string,
+  ) => {
+    calls.push(projectDir);
+    new TaskRepo().recordResult(currentTask.id, {
+      outputFiles: [],
+      outputSummary: '旧目录执行完成',
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: 1,
+    });
+    return {
+      taskId: currentTask.id,
+      success: true,
+      outputFiles: [],
+      outputSummary: '旧目录执行完成',
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: 1,
+    };
+  };
+
+  await orchestrator.executeTask(task);
+
+  assert.deepEqual(calls, [join(companyRoot, 'projects', project.id)]);
+})
+
+test('真实 Git 开发、QA 拒绝和返工创建独立 commit 且源分支不变', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-company-orchestrator-e2e-'));
+  try {
+    const sourceRoot = join(root, 'source');
+    const dataDir = join(root, 'data');
+    const artifactRoot = join(root, 'company');
+    mkdirSync(sourceRoot);
+    mkdirSync(dataDir);
+    mkdirSync(artifactRoot);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: sourceRoot });
+    writeFileSync(join(sourceRoot, 'README.md'), '# 源仓库\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: sourceRoot });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=测试用户',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-m',
+        '初始化',
+      ],
+      { cwd: sourceRoot },
+    );
+    execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: sourceRoot });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: sourceRoot });
+    const sourceBranch = execFileSync(
+      'git',
+      ['branch', '--show-current'],
+      { cwd: sourceRoot, encoding: 'utf8' },
+    ).trim();
+    const sourceHead = execFileSync(
+      'git',
+      ['rev-parse', 'HEAD'],
+      { cwd: sourceRoot, encoding: 'utf8' },
+    ).trim();
+    const sourceReadme = readFileSync(join(sourceRoot, 'README.md'), 'utf8');
+
+    const harnessScript = join(root, 'fixture-harness.cjs');
+    writeFileSync(harnessScript, [
+      "const { mkdirSync, writeFileSync } = require('node:fs');",
+      "const { join } = require('node:path');",
+      "const prompt = process.argv.slice(2).join(' ');",
+      "mkdirSync(join(process.cwd(), 'src'), { recursive: true });",
+      "const revision = prompt.includes('第 1 轮') ? 'revision-2' : 'revision-1';",
+      "writeFileSync(join(process.cwd(), 'src', 'feature.txt'), `${revision}\\n`);",
+      "process.stdout.write(`已写入 ${revision}\\n`);",
+    ].join('\n'));
+    const verifyScript = join(root, 'verify.cjs');
+    writeFileSync(verifyScript, [
+      "const { existsSync, readFileSync } = require('node:fs');",
+      "const path = 'src/feature.txt';",
+      "if (!existsSync(path) || !/^revision-[12]\\n$/.test(readFileSync(path, 'utf8'))) process.exit(1);",
+      "process.stdout.write('fixture verification passed\\n');",
+    ].join('\n'));
+    new CustomToolRepo().upsert({
+      id: 'fixture-harness',
+      name: 'fixture-harness',
+      type: 'cli',
+      description: '只修改夹具仓库中的确定性 Harness',
+      config: {
+        command: process.execPath,
+        argsTemplate: `${harnessScript} {prompt:q}`,
+        timeoutMs: 30_000,
+      },
+      enabled: true,
+    });
+
+    const provider = new ScriptedProvider([
+      'QA 读取 diff 与测试报告后拒绝：需要返工。',
+      'QA 存在阻断问题\n[[循环: 继续]]',
+      'QA 读取第二轮证据后通过。',
+      '返工已完成\n[[循环: 结束]]',
+    ]);
+    const registry = new LLMRegistry();
+    (registry as any).providers.set('p1', provider);
+    (registry as any).metadata.set('p1', {
+      source: 'test',
+      enabled: true,
+      model: 'test-model',
+      type: 'openai',
+    });
+    const runtime = createExecutionRuntime({
+      dataDir,
+      companyRoot: artifactRoot,
+    });
+    const company = makeCompany();
+    company.agents = [
+      {
+        ...company.agents[0]!,
+        id: 'dev-cli',
+        name: '开发 Harness',
+        executor: 'cli',
+        cliTool: 'fixture-harness',
+        cliModel: 'fixture',
+      },
+      {
+        ...company.agents[1]!,
+        id: 'qa-agent',
+        name: 'QA Agent',
+        executor: 'llm',
+        cliTool: undefined,
+        cliModel: undefined,
+      },
+    ];
+    const orchestrator = new Orchestrator(
+      registry,
+      company,
+      artifactRoot,
+      {},
+      undefined,
+      runtime.authorizerFactory,
+      runtime.agentRuntimeDependencies,
+    );
+    const verificationCommands = [{
+      command: process.execPath,
+      args: [verifyScript],
+      timeoutMs: 30_000,
+    }];
+    const project = await orchestrator.createProject({
+      title: '真实 Git 返工项目',
+      boss: '球球',
+      workflow: workflow('git-rework', '真实 Git 返工', {
+        version: 1,
+        nodes: [
+          { id: 'start', type: 'start' },
+          stage('requirements', '需求确认', 'qa-agent', ['start']),
+          { id: 'loop-start', type: 'loop_start', loopId: 'qa-rework', maxIterations: 3 },
+          {
+            ...stage('development', '研发实现', 'dev-cli', ['requirements', 'loop-end']),
+            verificationCommands,
+          },
+          stage('qa', 'QA 验收', 'qa-agent', ['development']),
+          {
+            id: 'loop-end',
+            type: 'loop_end',
+            loopId: 'qa-rework',
+            startNodeId: 'loop-start',
+            name: 'QA 返工判断',
+            description: '',
+            inputNodeIds: ['development', 'qa'],
+            exitCondition: {
+              type: 'llm_judgment',
+              agentId: 'qa-agent',
+              prompt: '存在问题时继续，否则结束',
+              inputNodeIds: ['development', 'qa'],
+            },
+          },
+          { id: 'end', type: 'end' },
+        ],
+        edges: [
+          { id: 'start-requirements', source: 'start', target: 'requirements', type: 'default' },
+          { id: 'requirements-loop', source: 'requirements', target: 'loop-start', type: 'default' },
+          { id: 'loop-development', source: 'loop-start', target: 'development', type: 'default' },
+          { id: 'development-qa', source: 'development', target: 'qa', type: 'default' },
+          { id: 'qa-loop-end', source: 'qa', target: 'loop-end', type: 'default' },
+          { id: 'loop-rework', source: 'loop-end', target: 'loop-start', type: 'loop_back' },
+          { id: 'loop-finish', source: 'loop-end', target: 'end', type: 'default' },
+        ],
+      }),
+      initialMessage: '实现真实文件变更',
+    });
+    await runtime.repositoryManager.bindProject(project.id, sourceRoot);
+    const requirement = new TaskRepo()
+      .listByProject(project.id)
+      .find((task) => task.workflowNodeId === 'requirements');
+    assert.ok(requirement);
+    new TaskRepo().recordResult(requirement.id, {
+      outputFiles: [],
+      outputSummary: '需求节点完成',
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: 1,
+    });
+
+    const completed = await orchestrator.tick(project.id);
+
+    assert.equal(completed.status, 'done');
+    const developmentTasks = new TaskRepo()
+      .listByProject(project.id)
+      .filter((task) => task.workflowNodeId === 'development');
+    assert.deepEqual(
+      developmentTasks.map((task) => task.workflowIteration),
+      [0, 1],
+    );
+    const runs = runtime.runs.listByProject(project.id);
+    assert.equal(runs.length, 2);
+    for (const run of runs) {
+      assert.equal(run.status, 'completed');
+      assert.match(run.managedBranch, new RegExp(`^agent/${project.id}/`));
+      assert.equal(existsSync(run.worktreePath), true);
+      assert.equal(
+        execFileSync(
+          'git',
+          ['rev-list', '--count', `${sourceHead}..${run.managedBranch}`],
+          { cwd: sourceRoot, encoding: 'utf8' },
+        ).trim(),
+        '1',
+      );
+      assert.deepEqual(
+        runtime.artifacts.listByExecutionRunAndProject(project.id, run.id)
+          .map((artifact) => artifact.type)
+          .filter((type) => type === 'git_diff' || type === 'test_report')
+          .sort(),
+        ['git_diff', 'test_report'],
+      );
+    }
+    const firstRun = runs.find((run) => (
+      run.idempotencyKey === `task:${developmentTasks[0]!.id}:attempt:0`
+    ));
+    const secondRun = runs.find((run) => (
+      run.idempotencyKey === `task:${developmentTasks[1]!.id}:attempt:0`
+    ));
+    assert.ok(firstRun);
+    assert.ok(secondRun);
+    assert.equal(
+      readFileSync(join(firstRun.worktreePath, 'src', 'feature.txt'), 'utf8'),
+      'revision-1\n',
+    );
+    assert.equal(
+      readFileSync(join(secondRun.worktreePath, 'src', 'feature.txt'), 'utf8'),
+      'revision-2\n',
+    );
+    assert.equal(
+      provider.requests.some((request) => {
+        const prompt = JSON.stringify(request.messages);
+        return prompt.includes('Artifact: git_diff')
+          && prompt.includes('Artifact: test_report');
+      }),
+      true,
+    );
+    assert.equal(
+      developmentTasks[1]!.prompt.includes('QA 存在阻断问题'),
+      true,
+    );
+    assert.equal(
+      execFileSync('git', ['branch', '--show-current'], {
+        cwd: sourceRoot,
+        encoding: 'utf8',
+      }).trim(),
+      sourceBranch,
+    );
+    assert.equal(
+      execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: sourceRoot,
+        encoding: 'utf8',
+      }).trim(),
+      sourceHead,
+    );
+    assert.equal(readFileSync(join(sourceRoot, 'README.md'), 'utf8'), sourceReadme);
+    assert.equal(existsSync(join(sourceRoot, 'src', 'feature.txt')), false);
+    assert.equal(
+      execFileSync('git', ['status', '--porcelain'], {
+        cwd: sourceRoot,
+        encoding: 'utf8',
+      }),
+      '',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+})

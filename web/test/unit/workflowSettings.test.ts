@@ -1623,3 +1623,5 @@ test('ChatInputBox 从工作流图推导阶段摘要，不依赖旧 stages 字�
   assert.match(chatInputBoxSource, /workflowStageLabels\(w\.graph\)\.join\(' → '\)/);
   assert.doesNotMatch(chatInputBoxSource, /'stages'/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

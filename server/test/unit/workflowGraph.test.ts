@@ -543,3 +543,43 @@ describe('旧图规范化', () => {
     assert.equal(edge.conditionIndex, 2);
   });
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('阶段验证命令按参数数组归一化并拒绝畸形配置', () => {
+    const source = graph() as unknown as {
+      nodes: Array<Record<string, unknown>>;
+      edges: Array<Record<string, unknown>>;
+      version: 1;
+    };
+    source.nodes[1]!.verificationCommands = [{
+      command: '/usr/bin/npm',
+      args: ['test'],
+      timeoutMs: 60_000,
+    }];
+    const normalized = normalizeWorkflowGraph(source);
+    const stage = normalized.nodes.find(node => node.id === 'stage');
+    assert.equal(stage?.type, 'stage');
+    if (stage?.type !== 'stage') throw new Error('阶段不存在');
+    assert.deepEqual(stage.verificationCommands, [{
+      command: '/usr/bin/npm',
+      args: ['test'],
+      timeoutMs: 60_000,
+    }]);
+    assert.doesNotThrow(() => validateWorkflowGraph(normalized));
+
+    for (const verificationCommands of [
+      'npm test',
+      [{ command: 'npm test', args: [], timeoutMs: 60_000 }],
+      [{ command: '/usr/bin/npm', args: 'test', timeoutMs: 60_000 }],
+      [{ command: '/usr/bin/npm', args: ['test'], timeoutMs: 0 }],
+    ]) {
+      const invalid = graph() as unknown as {
+        nodes: Array<Record<string, unknown>>;
+      };
+      invalid.nodes[1]!.verificationCommands = verificationCommands;
+      assert.throws(
+        () => validateWorkflowGraph(invalid as unknown as WorkflowGraph),
+        /验证命令/,
+      );
+    }
+  })

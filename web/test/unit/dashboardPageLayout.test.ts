@@ -79,3 +79,5 @@ test('Operational Studio dashboard CSS avoids oversized cards and pure-white pag
   assert.match(dashboardCss, /\.dashboard-metrics-strip[\s\S]*?grid-template-columns/);
   assert.doesNotMatch(dashboardCss, /border-radius:\s*(?:9|[1-9]\d+)px/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

@@ -16,7 +16,11 @@ import {
   AgentStatusRepo,
 } from '../../src/store/repository.js';
 import { freshDB, cleanupDB } from '../helpers/db.js';
-
+import { DomainSecurityError } from '../../src/domainErrors.js';
+import {
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
 let dir: string;
 let path: string;
 
@@ -582,3 +586,195 @@ test('AgentStatusRepo.getAll 多个 agent', () => {
   assert.equal(byId.a2.status, 'busy');
   assert.equal(byId.a3.status, 'offline');
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的辅助声明 ====
+function seedExecutionRun(projectId = 'p1', runId = 'run-1') {
+  const bindingId = `binding-${projectId}`;
+  const bindings = new RepositoryBindingRepo();
+  if (!bindings.get(bindingId)) {
+    bindings.create({
+      id: bindingId,
+      projectId,
+      repositoryRoot: `/tmp/${projectId}`,
+      repositoryIdentity: `identity-${projectId}`,
+    });
+  }
+  return new ExecutionRunRepo().create({
+    id: runId,
+    projectId,
+    workflowNodeId: 'node-dev',
+    agentId: 'agent-dev',
+    executorId: 'claude-code',
+    repositoryBindingId: bindingId,
+    idempotencyKey: `${projectId}:${runId}`,
+    baseCommit: 'a'.repeat(40),
+    managedBranch: `agent/${projectId}/${runId}`,
+    worktreePath: `/tmp/worktrees/${projectId}/${runId}`,
+    status: 'created',
+    permissionSnapshot: {
+      'workspace.read': 'allow',
+    },
+    reviewStatus: 'pending',
+  });
+}
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('TaskRepo.claim 仅按 pending 状态和 expected attempts 原子进入 running', () => {
+  const repo = new TaskRepo();
+  repo.create(makeTask({ attempts: 2 }));
+
+  assert.equal(repo.claim('t1', 'pending', 1), false);
+  assert.equal(repo.get('t1')?.status, 'pending');
+  assert.equal(repo.claim('t1', 'pending', 2), true);
+  assert.equal(repo.get('t1')?.status, 'running');
+  assert.ok(repo.get('t1')?.startedAt);
+  assert.equal(repo.claim('t1', 'pending', 2), false);
+
+  repo.updateStatus('t1', 'done');
+  assert.equal(repo.claim('t1', 'pending', 2), false);
+  assert.equal(repo.get('t1')?.status, 'done');
+})
+
+test('TaskRepo.recordResult 重复、并发或迟到的同次失败只递增一次 attempts', async () => {
+  const repo = new TaskRepo();
+  repo.create(makeTask({ status: 'running' }));
+  const failure = {
+    outputFiles: [],
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 100,
+    error: 'boom',
+  };
+
+  await Promise.all([
+    Promise.resolve().then(() => repo.recordResult('t1', failure, 0)),
+    Promise.resolve().then(() => repo.recordResult('t1', failure, 0)),
+  ]);
+  assert.equal(repo.get('t1')?.attempts, 1);
+
+  repo.updateStatus('t1', 'running');
+  repo.recordResult('t1', { ...failure, error: '迟到的旧失败' }, 0);
+  assert.equal(repo.get('t1')?.status, 'running');
+  assert.equal(repo.get('t1')?.attempts, 1);
+
+  repo.recordResult('t1', { ...failure, error: 'boom again' }, 1);
+  assert.equal(repo.get('t1')?.attempts, 2);
+})
+
+test('TaskRepo.incrementAttempts 按 expected attempts CAS，重复请求只递增一次', () => {
+  const repo = new TaskRepo();
+  repo.create(makeTask());
+  assert.equal(repo.incrementAttempts('t1', 0), true);
+  assert.equal(repo.incrementAttempts('t1', 0), false);
+  assert.equal(repo.incrementAttempts('t1', 1), true);
+  const got = repo.get('t1')!;
+  assert.equal(got.attempts, 2);
+})
+
+test('DeliverableRepo 复用旧表保存执行产物并按运行查询', () => {
+  const repo = new DeliverableRepo();
+  seedExecutionRun('p1', 'run-1');
+  seedExecutionRun('p1', 'run-2');
+  repo.create(makeDeliverable({
+    id: 'artifact-1',
+    taskId: undefined,
+    type: 'git_diff',
+    executionRunId: 'run-1',
+    workflowNodeOutputId: 'node-output-1',
+    sizeBytes: 128,
+    sha256: 'a'.repeat(64),
+  }));
+  repo.create(makeDeliverable({
+    id: 'artifact-2',
+    taskId: undefined,
+    type: 'execution_log',
+    executionRunId: 'run-2',
+  }));
+
+  const list = repo.listByExecutionRun('run-1');
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0], {
+    id: 'artifact-1',
+    projectId: 'p1',
+    taskId: undefined,
+    executionRunId: 'run-1',
+    workflowNodeOutputId: 'node-output-1',
+    type: 'git_diff',
+    path: '/tmp/x.ts',
+    mimeType: undefined,
+    sizeBytes: 128,
+    sha256: 'a'.repeat(64),
+    metadata: {},
+    createdAt: list[0]?.createdAt,
+  });
+})
+
+test('DeliverableRepo 拒绝写入其他项目的执行运行产物', () => {
+  new ProjectRepo().create(makeProject({ id: 'p2' }));
+  seedExecutionRun('p1', 'run-1');
+  const repo = new DeliverableRepo();
+
+  assert.throws(
+    () => repo.create(makeDeliverable({
+      id: 'cross-project-artifact',
+      projectId: 'p2',
+      taskId: undefined,
+      executionRunId: 'run-1',
+      type: 'git_diff',
+    })),
+    (error) => (
+      error instanceof DomainSecurityError
+      && error.message === '执行运行与交付物必须属于同一项目'
+    ),
+  );
+  assert.deepEqual(repo.listByProject('p2'), []);
+})
+
+test('DeliverableRepo 按项目和运行读取时不返回历史错配产物', () => {
+  new ProjectRepo().create(makeProject({ id: 'p2' }));
+  seedExecutionRun('p1', 'run-1');
+  const repo = new DeliverableRepo();
+  getDB().prepare(
+    `INSERT INTO deliverables (
+      id, project_id, task_id, execution_run_id, workflow_node_output_id,
+      type, path, mime_type, size_bytes, sha256, metadata, created_at
+    ) VALUES (?, ?, NULL, ?, NULL, ?, ?, NULL, NULL, NULL, ?, ?)`,
+  ).run(
+    'legacy-cross-project-artifact',
+    'p2',
+    'run-1',
+    'git_diff',
+    '/tmp/cross-project.patch',
+    '{}',
+    Date.now(),
+  );
+
+  assert.deepEqual(
+    repo.listByExecutionRunAndProject('p1', 'run-1'),
+    [],
+  );
+})
+
+test('DeliverableRepo 读取旧交付物时执行字段保持可选', () => {
+  const repo = new DeliverableRepo();
+  repo.create(makeDeliverable({ id: 'legacy-deliverable' }));
+  const [deliverable] = repo.listByProject('p1');
+  assert.equal(deliverable?.executionRunId, undefined);
+  assert.equal(deliverable?.workflowNodeOutputId, undefined);
+  assert.equal(deliverable?.sizeBytes, undefined);
+  assert.equal(deliverable?.sha256, undefined);
+})
+
+test('DeliverableRepo 写入和读取均拒绝未知产物类型', () => {
+  const repo = new DeliverableRepo();
+  assert.throws(
+    () => repo.create(makeDeliverable({ type: '__proto__' as never })),
+    /未知产物类型/,
+  );
+
+  repo.create(makeDeliverable());
+  getDB()
+    .prepare(`UPDATE deliverables SET type = ? WHERE id = ?`)
+    .run('unknown', 'd1');
+  assert.throws(() => repo.listByProject('p1'), /未知产物类型/);
+})

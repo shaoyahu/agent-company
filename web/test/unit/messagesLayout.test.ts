@@ -178,3 +178,46 @@ test('MessagesPage uses Operational Studio pane shell classes', () => {
   assert.match(cssSource, /\.messages-pane/);
   assert.match(cssSource, /\.messages-pane-header/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('消息布局始终使用横向 Flex 主区并约束详情抽屉宽度', () => {
+  const paneBlock = cssBlockByPattern(
+    /\.messages-list-pane,\s*\.messages-chat-pane,\s*\.messages-details-pane\s*\{([^}]*)\}/,
+    '面板共享',
+  );
+
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?display:\s*flex/);
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?width:\s*100%/);
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?min-width:\s*0/);
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?min-height:\s*0/);
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?height:\s*100%/);
+  assert.match(cssSource, /\.messages-layout\s*\{[\s\S]*?overflow:\s*hidden/);
+  assert.match(paneBlock, /min-width:\s*0/);
+  assert.match(
+    cssSource,
+    /\.messages-list-pane\s*\{[\s\S]*?flex:\s*0 0 clamp\(220px,\s*24vw,\s*300px\)/,
+  );
+  assert.match(
+    cssSource,
+    /\.messages-chat-pane\s*\{[\s\S]*?flex:\s*1 1 0/,
+  );
+  assert.match(
+    cssSource,
+    /\.messages-details-pane\s*\{[\s\S]*?width:\s*clamp\(260px,\s*28vw,\s*340px\)/,
+  );
+  assert.doesNotMatch(
+    cssSource,
+    /\.messages-layout\s*\{[\s\S]{0,180}?flex-direction:\s*column/,
+  );
+})
+
+test('窄屏规则不得隐藏主面板或改写为其他布局模式', () => {
+  assert.doesNotMatch(
+    cssSource,
+    /\.messages-(?:list|chat)-pane\s*\{[^}]*display:\s*none/,
+  );
+  assert.doesNotMatch(
+    cssSource,
+    /\.messages-layout\s*\{[^}]*display:\s*(?:grid|block)/,
+  );
+})

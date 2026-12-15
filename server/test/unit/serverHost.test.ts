@@ -14,7 +14,21 @@ import { closeDB, getDB } from '../../src/store/db.js';
 import { AgentRepo, DepartmentRepo } from '../../src/store/org.js';
 import { ProviderRepo } from '../../src/store/providers.js';
 import { CustomToolRepo } from '../../src/store/customTools.js';
-
+import { execFileSync } from 'node:child_process';
+import { ProjectRepo } from '../../src/store/repository.js';
+import {
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {
+  ApprovalRequestRepo,
+  ExecutionEventRepo,
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
 function makeDataDir(): string {
   return mkdtempSync(join(tmpdir(), 'agent-company-host-'));
 }
@@ -1011,3 +1025,229 @@ test('一键还原接口确认 token 错误时拒绝执行', async () => {
     removeDataDir(dataDir);
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('生产 Server 注册仓库执行路由并通过 RepositoryManager 真实绑定仓库', async () => {
+  const dataDir = makeDataDir();
+  const companyRoot = makeDataDir();
+  const repositoryRoot = makeDataDir();
+  const plainDirectory = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProjectRepo().create({
+    id: 'repository-api-project',
+    title: '仓库 API 项目',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {},
+  });
+  closeDB();
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repositoryRoot });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: repositoryRoot });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repositoryRoot });
+  writeFileSync(join(repositoryRoot, 'README.md'), '# 测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repositoryRoot });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: repositoryRoot });
+
+  const server = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    const invalidBind = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: plainDirectory }),
+      },
+    );
+    assert.equal(invalidBind.status, 400);
+    assert.match(
+      (await invalidBind.json() as { error: string }).error,
+      /不是 Git 仓库/,
+    );
+
+    const bind = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: repositoryRoot }),
+      },
+    );
+    assert.equal(bind.status, 200, await bind.text());
+
+    const detail = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+    );
+    assert.equal(detail.status, 200);
+    const body = await detail.json() as {
+      repository: { projectId: string; repositoryRoot: string };
+    };
+    assert.equal(body.repository.projectId, 'repository-api-project');
+    assert.equal(body.repository.repositoryRoot, realpathSync(repositoryRoot));
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+    removeDataDir(companyRoot);
+    removeDataDir(repositoryRoot);
+    removeDataDir(plainDirectory);
+  }
+})
+
+test('生产 Server 在接受请求前依序恢复遗留授权和其他中断运行', async () => {
+  const dataDir = makeDataDir();
+  const companyRoot = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProjectRepo().create({
+    id: 'recovery-project',
+    title: '启动恢复项目',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {},
+  });
+  new RepositoryBindingRepo().create({
+    id: 'recovery-binding',
+    projectId: 'recovery-project',
+    repositoryRoot: '/tmp/recovery-repository',
+    repositoryIdentity: 'recovery-identity',
+  });
+  const runs = new ExecutionRunRepo();
+  const makeRun = (id: string, status: 'running' | 'awaiting_approval') => ({
+    id,
+    projectId: 'recovery-project',
+    workflowNodeId: 'node-dev',
+    agentId: 'agent-dev',
+    executorId: 'claude-code',
+    repositoryBindingId: 'recovery-binding',
+    idempotencyKey: `recovery:${id}`,
+    baseCommit: 'a'.repeat(40),
+    managedBranch: `agent/recovery-project/${id}`,
+    worktreePath: `/tmp/worktrees/recovery-project/${id}`,
+    status,
+    permissionSnapshot: {
+      'workspace.read': 'allow' as const,
+    },
+    reviewStatus: 'pending' as const,
+  });
+  runs.create(makeRun('run-with-approval', 'awaiting_approval'));
+  runs.create(makeRun('run-without-approval', 'running'));
+  new ApprovalRequestRepo().create({
+    id: 'approval-before-restart',
+    executionRunId: 'run-with-approval',
+    permission: 'workspace.delete',
+    operation: { path: 'src/old.ts' },
+    expiresAt: Date.now() + 60_000,
+  });
+  closeDB();
+
+  const server = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    for (const runId of ['run-with-approval', 'run-without-approval']) {
+      const response = await fetch(`${server.origin}/api/executions/${runId}`);
+      assert.equal(response.status, 200);
+      const body = await response.json() as {
+        execution: { status: string; error?: string };
+      };
+      assert.equal(body.execution.status, 'failed');
+      assert.equal(body.execution.error, undefined);
+      assert.match(new ExecutionRunRepo().get(runId)?.error ?? '', /服务重启/);
+    }
+
+    const approvals = new ApprovalRequestRepo();
+    assert.equal(
+      approvals.get('approval-before-restart')?.status,
+      'expired',
+    );
+    const events = new ExecutionEventRepo();
+    for (const runId of ['run-with-approval', 'run-without-approval']) {
+      const failedEvents = events.list(runId, 0, 100).filter((event) => (
+        event.type === 'status' && event.payload.status === 'failed'
+      ));
+      assert.equal(failedEvents.length, 1, `${runId} 只能写入一次失败状态事件`);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+    removeDataDir(companyRoot);
+  }
+})
+
+test('工具新建和更新统一执行 Connector 安全 ID 约束', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const id of [
+      '',
+      '   ',
+      '__proto__',
+      '__PROTO__',
+      'constructor',
+      'Constructor',
+      'prototype',
+      'PROTOTYPE',
+      '_tool',
+      '-tool',
+      'tool.name',
+      'tool/name',
+      '中文',
+      'a'.repeat(65),
+    ]) {
+      const response = await fetch(`${server.origin}/api/tools`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          name: 'safe-name',
+          type: 'prompt',
+          config: { template: 'ok' },
+        }),
+      });
+      assert.equal(response.status, 400, `${JSON.stringify(id)}: ${await response.text()}`);
+    }
+
+    const create = await fetch(`${server.origin}/api/tools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'Tool_ID-1',
+        name: 'Tool_ID-1',
+        type: 'prompt',
+        config: { template: 'ok' },
+      }),
+    });
+    assert.equal(create.status, 200, await create.text());
+
+    const bodyId = await fetch(`${server.origin}/api/tools/Tool_ID-1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'Constructor' }),
+    });
+    assert.equal(bodyId.status, 400, await bodyId.text());
+
+    new CustomToolRepo().upsert({
+      id: 'legacy.tool',
+      name: 'legacy-tool',
+      type: 'prompt',
+      description: '',
+      config: { template: 'ok' },
+      enabled: true,
+    });
+    const pathId = await fetch(`${server.origin}/api/tools/legacy.tool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ description: '不应更新' }),
+    });
+    assert.equal(pathId.status, 400, await pathId.text());
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+})

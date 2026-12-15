@@ -93,6 +93,27 @@ const ENDPOINTS = [
   { method: 'GET',    path: '/api/projects/__proto__/messages',
     route: '/api/projects/:id/messages',
     expect: 404, desc: '项目消息 hostile ID' },
+  { method: 'GET',    path: '/api/projects/__proto__/executions',
+    route: '/api/projects/:id/executions',
+    expect: 400, desc: '执行列表 hostile 项目 ID' },
+  { method: 'GET',    path: '/api/executions/__proto__',
+    route: '/api/executions/:runId',
+    expect: 400, desc: '执行详情 hostile 运行 ID' },
+  { method: 'GET',    path: '/api/executions/__proto__/events',
+    route: '/api/executions/:runId/events',
+    expect: 400, desc: '执行事件 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/cancel',
+    route: '/api/executions/:runId/cancel',
+    body: {}, expect: 400, desc: '取消执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/discard',
+    route: '/api/executions/:runId/discard',
+    body: {}, expect: 400, desc: '废弃执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/review',
+    route: '/api/executions/:runId/review',
+    body: { decision: 'accept' }, expect: 400, desc: '审查执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/approvals/approval-1/resolve',
+    route: '/api/executions/:runId/approvals/:approvalId/resolve',
+    body: { decision: 'allow' }, expect: 400, desc: '解决授权 hostile 运行 ID' },
   { method: 'GET',    path: '/api/agents',                        expect: 200, desc: 'Agent 列表' },
   { method: 'GET',    path: '/api/departments',                   expect: 200, desc: '部门列表' },
   { method: 'GET',    path: '/api/tools',                         expect: 200, desc: 'Tool 列表' },
@@ -258,6 +279,7 @@ test('smoke 端点表完整覆盖全部 project method/path', () => {
       'POST /api/projects/:id/say',
       'POST /api/projects/:id/run-to-completion',
       'GET /api/projects/:id/messages',
+      'GET /api/projects/:id/executions',
     ],
   );
 });
@@ -1385,3 +1407,55 @@ test('POST /api/agents/:id/chat — CLI spawn 输出含 http:// URL 时,oauthUrl
     db.close();
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('smoke 端点表完整覆盖全部 execution method/path', () => {
+  assert.deepEqual(
+    ENDPOINTS
+      .filter((endpoint) => endpoint.route?.startsWith('/api/executions'))
+      .map((endpoint) => `${endpoint.method} ${endpoint.route}`),
+    [
+      'GET /api/executions/:runId',
+      'GET /api/executions/:runId/events',
+      'POST /api/executions/:runId/cancel',
+      'POST /api/executions/:runId/discard',
+      'POST /api/executions/:runId/review',
+      'POST /api/executions/:runId/approvals/:approvalId/resolve',
+    ],
+  );
+})
+
+test('POST workflow 无出口阶段返回 400 和中文原因', async () => {
+  const r = await fetch(`${BASE}/api/workflows`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: `smoke-disconnected-${Date.now()}`,
+      name: 'Smoke 断路流程',
+      graph: {
+        version: 1,
+        nodes: [
+          { id: 'start', type: 'start' },
+          { id: 'end', type: 'end' },
+          {
+            id: 'orphan',
+            type: 'stage',
+            stage: 'orphan',
+            name: '无出口阶段',
+            description: '',
+            agentId: 'smoke-agent',
+            inputNodeIds: [],
+            prompt: '不会执行',
+          },
+        ],
+        edges: [
+          { id: 'edge-end', source: 'start', target: 'end', type: 'default' },
+        ],
+      },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /必须有且仅有一个默认出口/);
+})
+

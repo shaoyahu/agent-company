@@ -14,6 +14,14 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentConfig, Task } from '../../src/types/company.js';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 
 let dir: string;
 let path: string;
@@ -684,3 +692,5 @@ test('runCliAgent:stdinTemplate 里的 {prompt:q} quoting 也支持(球球要求
     db.prepare(`DELETE FROM custom_tools WHERE id = 'stdin-quote-test'`).run();
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

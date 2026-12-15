@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ProjectWorkspace } from '../../src/components/KanbanBoard.js';
+import { readFileSync } from 'node:fs';
 
 const idleRuntime = {
   status: 'idle' as const,
@@ -75,3 +76,14 @@ test('SOLO 项目最后一条仍是老板消息时展示等待回复状态', () 
   assert.match(html, /role="status" aria-live="polite"/);
   assert.match(html, /Agent 正在回复/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的辅助声明 ====
+const boardSource = readFileSync(
+  new URL('../../src/components/KanbanBoard.tsx', import.meta.url),
+  'utf8',
+);
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('消息流滚动依赖等待态变化', () => {
+  assert.match(boardSource, /\[messages\.length, showReplyLoading\]/);
+})

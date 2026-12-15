@@ -39,3 +39,15 @@ test('ThemePicker 对非法值回退信号工厂', () => {
 
   assert.match(html, /data-theme-option="console"[^>]*data-selected="true"/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('ThemePicker 对非法值回退专业控制台', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ThemePicker, {
+      value: '__proto__' as any,
+      onChange: () => {},
+    }),
+  );
+
+  assert.match(html, /data-theme-option="console"[^>]*data-selected="true"/);
+})

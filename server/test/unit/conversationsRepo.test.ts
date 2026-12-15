@@ -1129,3 +1129,5 @@ test('讨论统计和投递失败接口拒绝 hostile input 与空错误', () =>
     );
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

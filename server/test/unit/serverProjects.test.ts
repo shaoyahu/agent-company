@@ -32,7 +32,24 @@ import { WorkflowRepo } from '../../src/store/workflows.js';
 import type { AgentConfig, CompanyConfig } from '../../src/types/company.js';
 import type { WorkflowGraph } from '../../src/workflows/model.js';
 import { cleanupDB, freshDB } from '../helpers/db.js';
-
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {
+  migrateLegacyExecutionSettings,
+  startAgentCompanyServer,
+} from '../../src/bootstrap.js';
+import { createExecutionRuntime } from '../../src/execution/runtime.js';
+import {
+  ExecutionEventRepo,
+  ExecutionRunRepo,
+  PermissionPolicyRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
 let dbDir = '';
 let dbPath = '';
 const roots: string[] = [];
@@ -2367,3 +2384,299 @@ test('项目消息列表拒绝非法或超范围 limit', async () => {
     await server.app.close();
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的辅助声明 ====
+function makeRoot(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(root);
+  return root;
+}
+
+function initGitRepository(): { root: string; head: string } {
+  const root = makeRoot('agent-company-legacy-git-');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: root });
+  writeFileSync(join(root, 'README.md'), '# 旧项目\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: root });
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=测试用户',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      '初始化',
+    ],
+    { cwd: root },
+  );
+  return {
+    root,
+    head: execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim(),
+  };
+}
+
+function createLegacyProject(
+  id: string,
+  metadata: Record<string, unknown>,
+): void {
+  new ProjectRepo().create({
+    id,
+    title: `旧项目 ${id}`,
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata,
+  });
+}
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('旧 projectDir 仅在真实 Git 校验后迁移绑定，非 Git 目录保持旧值', async () => {
+  const gitRepository = initGitRepository();
+  const plainDirectory = makeRoot('agent-company-legacy-plain-');
+  createLegacyProject('legacy-git', { projectDir: gitRepository.root });
+  createLegacyProject('legacy-plain', { projectDir: plainDirectory });
+  const runtime = createExecutionRuntime({
+    dataDir: dbDir,
+    companyRoot: makeRoot('agent-company-legacy-company-'),
+  });
+
+  await migrateLegacyExecutionSettings(runtime);
+
+  assert.equal(
+    runtime.bindings.getByProject('legacy-git')?.repositoryRoot,
+    realpathSync(gitRepository.root),
+  );
+  assert.equal(
+    Object.hasOwn(new ProjectRepo().get('legacy-git')!.metadata, 'projectDir'),
+    false,
+  );
+  assert.equal(runtime.bindings.getByProject('legacy-plain'), null);
+  assert.equal(
+    new ProjectRepo().get('legacy-plain')?.metadata.projectDir,
+    plainDirectory,
+  );
+  assert.equal(
+    Object.hasOwn(
+      new ProjectRepo().get('legacy-plain')!.metadata,
+      'executionMigrationBlockedReason',
+    ),
+    false,
+  );
+})
+
+test('真实含外部 filter 的 Git 仓库迁移失败后阻断直连，修复后重新迁移清除阻断', async () => {
+  const gitRepository = initGitRepository();
+  execFileSync(
+    'git',
+    ['config', 'filter.unsafe.clean', '/bin/sh -c "cat"'],
+    { cwd: gitRepository.root },
+  );
+  createLegacyProject('legacy-unsafe-git', {
+    projectDir: gitRepository.root,
+    autoApprove: 'always',
+  });
+  const runtime = createExecutionRuntime({
+    dataDir: dbDir,
+    companyRoot: makeRoot('agent-company-legacy-unsafe-'),
+  });
+
+  await migrateLegacyExecutionSettings(runtime);
+
+  assert.equal(runtime.bindings.getByProject('legacy-unsafe-git'), null);
+  const blocked = new ProjectRepo().get('legacy-unsafe-git')!.metadata;
+  assert.equal(blocked.projectDir, gitRepository.root);
+  assert.match(
+    String(blocked.executionMigrationBlockedReason),
+    /外部 Git filter/,
+  );
+
+  execFileSync(
+    'git',
+    ['config', '--unset-all', 'filter.unsafe.clean'],
+    { cwd: gitRepository.root },
+  );
+  await migrateLegacyExecutionSettings(runtime);
+
+  assert.ok(runtime.bindings.getByProject('legacy-unsafe-git'));
+  const migrated = new ProjectRepo().get('legacy-unsafe-git')!.metadata;
+  assert.equal(Object.hasOwn(migrated, 'projectDir'), false);
+  assert.equal(Object.hasOwn(migrated, 'autoApprove'), false);
+  assert.equal(
+    Object.hasOwn(migrated, 'executionMigrationBlockedReason'),
+    false,
+  );
+})
+
+test('旧 autoApprove 显式迁移为独立策略且未知值默认拒绝', async () => {
+  const gitRepository = initGitRepository();
+  for (const [id, autoApprove] of [
+    ['legacy-always', 'always'],
+    ['legacy-prompt', 'prompt'],
+    ['legacy-never', 'never'],
+    ['legacy-invalid', 'unexpected'],
+  ] as const) {
+    createLegacyProject(id, {
+      projectDir: gitRepository.root,
+      autoApprove,
+    });
+  }
+  new CustomToolRepo().upsert({
+    id: 'publisher',
+    name: '发布工具',
+    type: 'http',
+    description: '',
+    config: { url: 'https://example.com/publish' },
+    enabled: true,
+  });
+  const runtime = createExecutionRuntime({
+    dataDir: dbDir,
+    companyRoot: makeRoot('agent-company-legacy-policy-'),
+  });
+  runtime.permissionPolicies.upsert({
+    scopeType: 'project',
+    scopeId: 'legacy-always',
+    permission: 'git.remoteWrite',
+    decision: 'allow',
+  });
+  runtime.permissionPolicies.upsert({
+    scopeType: 'project',
+    scopeId: 'legacy-always',
+    permission: 'connector.publish:publisher',
+    decision: 'allow',
+  });
+
+  await migrateLegacyExecutionSettings(runtime);
+
+  assert.equal(
+    Object.hasOwn(
+      new ProjectRepo().get('legacy-always')!.metadata,
+      'autoApprove',
+    ),
+    false,
+  );
+  const expected = new Map([
+    ['legacy-always', ['allow', 'allow', 'deny']],
+    ['legacy-prompt', ['ask', 'ask', 'ask']],
+    ['legacy-never', ['deny', 'deny', 'deny']],
+    ['legacy-invalid', ['deny', 'deny', 'deny']],
+  ]);
+  for (const [projectId, decisions] of expected) {
+    assert.deepEqual(
+      [
+        runtime.permissionPolicies.getProject(projectId, 'workspace.write')?.decision,
+        runtime.permissionPolicies.getProject(projectId, 'command.general')?.decision,
+        runtime.permissionPolicies.getProject(projectId, 'network.general')?.decision,
+      ],
+      decisions,
+    );
+    for (const permission of [
+      'git.remoteWrite',
+      'git.merge',
+      'git.destructive',
+      'connector.publish:publisher',
+    ] as const) {
+      assert.equal(
+        runtime.permissionPolicies.getProject(projectId, permission)?.decision,
+        projectId === 'legacy-always'
+          && (
+            permission === 'git.remoteWrite'
+            || permission === 'connector.publish:publisher'
+          )
+          ? 'allow'
+          : 'deny',
+        `${projectId} 的 ${permission} 应保留已有策略或补默认拒绝`,
+      );
+    }
+  }
+})
+
+test('重复旧配置迁移不重复绑定或策略，也不覆盖用户已修改策略', async () => {
+  const gitRepository = initGitRepository();
+  createLegacyProject('legacy-idempotent', {
+    projectDir: gitRepository.root,
+    autoApprove: 'prompt',
+  });
+  const runtime = createExecutionRuntime({
+    dataDir: dbDir,
+    companyRoot: makeRoot('agent-company-legacy-idempotent-'),
+  });
+
+  await migrateLegacyExecutionSettings(runtime);
+  runtime.permissionPolicies.upsert({
+    scopeType: 'project',
+    scopeId: 'legacy-idempotent',
+    permission: 'workspace.write',
+    decision: 'deny',
+  });
+  await migrateLegacyExecutionSettings(runtime);
+
+  assert.equal(runtime.bindings.list().length, 1);
+  assert.equal(
+    runtime.permissionPolicies.listByProject('legacy-idempotent')
+      .filter((item) => item.permission === 'workspace.write').length,
+    1,
+  );
+  assert.equal(
+    runtime.permissionPolicies
+      .getProject('legacy-idempotent', 'workspace.write')?.decision,
+    'deny',
+  );
+})
+
+test('真实 bootstrap 将遗留 awaiting_approval 运行标记失败并保留 worktree', async () => {
+  const dataDir = makeRoot('agent-company-bootstrap-data-');
+  const companyRoot = makeRoot('agent-company-bootstrap-company-');
+  const gitRepository = initGitRepository();
+  closeDB();
+  const bootstrapDbPath = join(dataDir, 'company.db');
+  getDB(bootstrapDbPath);
+  const bootstrapRuntime = createExecutionRuntime({ dataDir, companyRoot });
+  createLegacyProject('bootstrap-project', {});
+  bootstrapRuntime.bindings.create({
+    id: 'bootstrap-binding',
+    projectId: 'bootstrap-project',
+    repositoryRoot: realpathSync(gitRepository.root),
+    repositoryIdentity: 'bootstrap-identity',
+  });
+  const worktreePath = join(dataDir, 'worktrees', 'bootstrap-project', 'run-1');
+  mkdirSync(worktreePath, { recursive: true });
+  bootstrapRuntime.runs.create({
+    id: 'run-1',
+    projectId: 'bootstrap-project',
+    agentId: 'agent-1',
+    executorId: 'executor-1',
+    repositoryBindingId: 'bootstrap-binding',
+    idempotencyKey: 'bootstrap:run-1',
+    baseCommit: gitRepository.head,
+    managedBranch: 'agent/bootstrap-project/run-1',
+    worktreePath,
+    status: 'awaiting_approval',
+    permissionSnapshot: {},
+    reviewStatus: 'pending',
+  });
+  closeDB();
+
+  const server = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    const run = new ExecutionRunRepo().get('run-1');
+    assert.equal(run?.status, 'failed');
+    assert.match(run?.error ?? '', /服务重启/);
+    assert.equal(realpathSync(run!.worktreePath), realpathSync(worktreePath));
+    const statusEvents = new ExecutionEventRepo().list('run-1', 0, 20)
+      .filter((event) => event.type === 'status');
+    assert.equal(statusEvents.at(-1)?.payload.status, 'failed');
+    assert.match(String(statusEvents.at(-1)?.payload.error ?? ''), /服务重启/);
+  } finally {
+    await server.close();
+    closeDB();
+    getDB(dbPath);
+  }
+})

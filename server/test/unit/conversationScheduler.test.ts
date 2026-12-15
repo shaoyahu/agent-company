@@ -171,3 +171,40 @@ test('Agent 调度器复用指定 Agent 的 LLM 配置但不要求它是群成�
   assert.equal(requests.length, 1);
   assert.match(String(requests[0]!.messages[0]?.content), /判断群聊是否需要停止/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('LLM 调度器按 conversation.schedulerLlm 调 provider 并返回暂停原因', async () => {
+  const requests: ChatRequest[] = [];
+  const provider: LLMProvider = {
+    id: 'llm-main',
+    type: 'openai',
+    async chat(request) {
+      requests.push(request);
+      return {
+        text: '{"decision":"pause_conversation","reason":"讨论已经收敛，已暂停群聊。"}',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 5 },
+      };
+    },
+    async *stream() {
+      throw new Error('不应调用 stream');
+    },
+  };
+  const scheduler = createConversationScheduler(makeDeps({
+    getProvider: (id) => id === 'llm-main' ? provider : undefined,
+  }), () => agents);
+
+  const decision = await scheduler.decide({
+    conversation,
+    latestAgentMessage,
+    history: [latestAgentMessage],
+  });
+
+  assert.deepEqual(decision, {
+    decision: 'pause_conversation',
+    reason: '讨论已经收敛，已暂停群聊。',
+  });
+  assert.equal(requests.length, 1);
+  assert.match(String(requests[0]!.messages.at(-1)?.content), /架构讨论/);
+})

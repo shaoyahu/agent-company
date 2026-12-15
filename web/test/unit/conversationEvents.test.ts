@@ -376,3 +376,248 @@ test('runConversationMutation 写操作失败时不执行回读', async () => {
   );
   assert.deepEqual(calls, ['write']);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('parseWebSocketData 解析三类运行事件并保留项目归属', () => {
+  const run = {
+    id: 'run-1',
+    projectId: 'p1',
+    workflowNodeId: 'node-dev',
+    agentId: 'agent-dev',
+    executorId: 'claude-code',
+    baseCommit: 'a'.repeat(40),
+    managedBranch: 'agent/p1/run-1',
+    status: 'running',
+    reviewStatus: 'pending',
+    cleanupStatus: 'pending',
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  const executionEvent = {
+    id: 'event-1',
+    executionRunId: 'run-1',
+    sequence: 1,
+    type: 'log',
+    payload: { chunk: '开始' },
+    truncated: false,
+    createdAt: 2,
+  };
+  const approval = {
+    id: 'approval-1',
+    executionRunId: 'run-1',
+    workflowNodeId: 'node-dev',
+    agentId: 'agent-dev',
+    executorId: 'claude-code',
+    scope: { type: 'run', id: 'run-1' },
+    permission: 'workspace.delete',
+    operation: { path: 'src/old.ts' },
+    enforcement: 'audited',
+    status: 'pending',
+    expiresAt: 60_000,
+    createdAt: 2,
+    updatedAt: 2,
+  };
+
+  assert.deepEqual(parseWebSocketData(JSON.stringify({
+    type: 'execution_updated',
+    run,
+  })), {
+    type: 'execution_updated',
+    run,
+  });
+  assert.deepEqual(parseWebSocketData({
+    type: 'execution_event',
+    projectId: 'p1',
+    runId: 'run-1',
+    event: executionEvent,
+  }), {
+    type: 'execution_event',
+    projectId: 'p1',
+    runId: 'run-1',
+    event: executionEvent,
+  });
+  assert.deepEqual(parseWebSocketData({
+    type: 'approval_requested',
+    projectId: 'p1',
+    approval,
+  }), {
+    type: 'approval_requested',
+    projectId: 'p1',
+    approval,
+  });
+})
+
+test('parseWebSocketData 白名单重建运行广播并丢弃内部字段', () => {
+  assert.deepEqual(parseWebSocketData({
+    type: 'execution_updated',
+    run: {
+      id: 'run-1',
+      projectId: 'p1',
+      workflowNodeId: 'node-dev',
+      agentId: 'agent-dev',
+      executorId: 'claude-code',
+      baseCommit: 'a'.repeat(40),
+      managedBranch: 'agent/p1/run-1',
+      status: 'failed',
+      reviewStatus: 'pending',
+      cleanupStatus: 'pending',
+      error: 'secret-token at /Users/private/worktrees/p1/run-1',
+      worktreePath: '/Users/private/worktrees/p1/run-1',
+      idempotencyKey: 'task:secret',
+      permissionSnapshot: { 'workspace.read': 'allow' },
+      extra: '必须丢弃',
+      createdAt: 1,
+      updatedAt: 2,
+    },
+    extra: '必须丢弃',
+  }), {
+    type: 'execution_updated',
+    run: {
+      id: 'run-1',
+      projectId: 'p1',
+      workflowNodeId: 'node-dev',
+      agentId: 'agent-dev',
+      executorId: 'claude-code',
+      baseCommit: 'a'.repeat(40),
+      managedBranch: 'agent/p1/run-1',
+      status: 'failed',
+      reviewStatus: 'pending',
+      cleanupStatus: 'pending',
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  });
+})
+
+test('parseWebSocketData 按类型重建事件和授权并递归丢弃敏感字段', () => {
+  assert.deepEqual(parseWebSocketData({
+    type: 'execution_event',
+    projectId: 'p1',
+    runId: 'run-1',
+    event: {
+      id: 'event-1',
+      executionRunId: 'run-1',
+      sequence: 1,
+      type: 'log',
+      payload: {
+        stream: 'stderr',
+        text: '失败',
+        error: 'raw stack',
+        token: 'secret-token',
+        extra: '必须丢弃',
+      },
+      truncated: false,
+      createdAt: 2,
+      extra: '必须丢弃',
+    },
+    extra: '必须丢弃',
+  }), {
+    type: 'execution_event',
+    projectId: 'p1',
+    runId: 'run-1',
+    event: {
+      id: 'event-1',
+      executionRunId: 'run-1',
+      sequence: 1,
+      type: 'log',
+      payload: {
+        stream: 'stderr',
+        text: '失败',
+      },
+      truncated: false,
+      createdAt: 2,
+    },
+  });
+
+  assert.deepEqual(parseWebSocketData({
+    type: 'approval_requested',
+    projectId: 'p1',
+    approval: {
+      id: 'approval-1',
+      executionRunId: 'run-1',
+      workflowNodeId: 'node-dev',
+      agentId: 'agent-dev',
+      executorId: 'claude-code',
+      scope: { type: 'run', id: 'run-1', extra: '必须丢弃' },
+      permission: 'workspace.delete',
+      operation: {
+        action: 'delete',
+        input: {
+          path: 'src/old.ts',
+          secret: 'private',
+          nested: {
+            value: '保留',
+            authorization: 'Bearer private',
+            extra: '保留',
+          },
+        },
+        error: 'raw stack',
+        extra: '保留',
+      },
+      enforcement: 'audited',
+      status: 'pending',
+      expiresAt: 60_000,
+      createdAt: 2,
+      updatedAt: 2,
+      extra: '必须丢弃',
+    },
+    extra: '必须丢弃',
+  }), {
+    type: 'approval_requested',
+    projectId: 'p1',
+    approval: {
+      id: 'approval-1',
+      executionRunId: 'run-1',
+      workflowNodeId: 'node-dev',
+      agentId: 'agent-dev',
+      executorId: 'claude-code',
+      scope: { type: 'run', id: 'run-1' },
+      permission: 'workspace.delete',
+      operation: {
+        action: 'delete',
+        input: {
+          path: 'src/old.ts',
+          nested: {
+            value: '保留',
+            extra: '保留',
+          },
+        },
+        extra: '保留',
+      },
+      enforcement: 'audited',
+      status: 'pending',
+      expiresAt: 60_000,
+      createdAt: 2,
+      updatedAt: 2,
+    },
+  });
+})
+
+test('parseWebSocketData 安全忽略畸形运行事件和未知事件并记录开发日志', () => {
+  const messages: unknown[][] = [];
+  const originalDebug = console.debug;
+  console.debug = (...args: unknown[]) => messages.push(args);
+  try {
+    for (const value of [
+      { type: 'execution_updated', run: null },
+      {
+        type: 'execution_event',
+        projectId: 'p1',
+        runId: 'run-1',
+        event: { sequence: -1 },
+      },
+      {
+        type: 'approval_requested',
+        projectId: 'old-project',
+        approval: { id: '__proto__' },
+      },
+      { type: 'unknown_execution_event', projectId: 'p1' },
+    ]) {
+      assert.doesNotThrow(() => parseWebSocketData(value));
+      assert.equal(parseWebSocketData(value), null);
+    }
+  } finally {
+    console.debug = originalDebug;
+  }
+  assert.ok(messages.length >= 1);
+})

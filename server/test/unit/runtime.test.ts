@@ -18,6 +18,9 @@ import { installFromContent } from '../../src/skills/scanner.js';
 import type { LLMRegistry, LLMMessage, ChatResponse, ToolCall } from '../../src/llm/types.js';
 import type { AgentConfig, Task } from '../../src/types/company.js';
 import { ProjectRepo, TaskRepo, MessageRepo, AgentStatusRepo, DeliverableRepo } from '../../src/store/repository.js';
+import { ExecutionAlreadyRunningError } from '../../src/execution/executionService.js';
+import { reloadCustomTools } from '../../src/agent/customTools.js';
+import { RepositoryBindingRepo } from '../../src/store/execution.js';
 
 let dir: string;
 let path: string;
@@ -886,3 +889,1123 @@ test('runTask:不传 opts 时 thinking 默认 true + autoApprove 默认 never', 
   assert.ok(capturedSystem.includes('思考模式'), '默认 thinking=true 应有"思考模式"段');
   assert.ok(capturedSystem.includes('绝不执行'), '默认 autoApprove=never 应有"绝不执行"段');
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的辅助声明 ====
+function seedManagedCliTask(): {
+  baseCommit: string;
+  verificationCommands: Array<{
+    command: string;
+    args: string[];
+    timeoutMs: number;
+  }>;
+} {
+  const baseCommit = 'a'.repeat(40);
+  const verificationCommands = [{
+    command: '/usr/bin/npm',
+    args: ['test'],
+    timeoutMs: 60_000,
+  }];
+  const db = getDB();
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'cli-tool-1',
+    'managed-cli',
+    'cli',
+    '受管 CLI',
+    JSON.stringify({
+      command: '/bin/echo',
+      argsTemplate: '{{prompt}}',
+    }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+  db.prepare('UPDATE tasks SET workflow_node_id = ? WHERE id = ?')
+    .run('build', 't1');
+  db.prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    workflowSnapshot: {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'build',
+          type: 'stage',
+          stage: 'dev',
+          name: '构建',
+          description: '',
+          agentId: 'a1',
+          inputNodeIds: [],
+          prompt: '实现功能',
+          verificationCommands,
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-build', source: 'start', target: 'build', type: 'default' },
+        { id: 'build-end', source: 'build', target: 'end', type: 'default' },
+      ],
+    },
+  }), 'p1');
+  new RepositoryBindingRepo().create({
+    id: 'binding-1',
+    projectId: 'p1',
+    repositoryRoot: projectDir,
+    repositoryIdentity: 'repository-identity',
+  });
+  return { baseCommit, verificationCommands };
+}
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('runTask:迁移阻断且无 binding 时拒绝 CLI，不进入 runCliAgent', async () => {
+  const marker = join(projectDir, 'cli-was-run');
+  const db = getDB();
+  db.prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    projectDir,
+    executionMigrationBlockedReason: '检测到外部 Git filter',
+  }), 'p1');
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'blocked-cli',
+    'blocked-cli',
+    'cli',
+    '不应执行',
+    JSON.stringify({
+      command: '/bin/sh',
+      argsTemplate: `-c "printf invoked > ${marker}"`,
+      staticModels: ['test-model'],
+    }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+
+  const result = await new AgentRuntime(new FakeRegistry() as any).runTask(
+    makeTask(),
+    makeAgent({
+      executor: 'cli',
+      cliTool: 'blocked-cli',
+      cliModel: 'test-model',
+    }),
+    projectDir,
+  );
+
+  assert.equal(result.success, false);
+  assert.match(result.error ?? '', /仓库迁移.*阻断.*拒绝执行.*CLI/);
+  assert.equal(existsSync(marker), false);
+})
+
+test('runTask:迁移阻断且无 binding 时拒绝文件工具', async () => {
+  const blockedPath = join(projectDir, 'blocked-write.ts');
+  getDB().prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    projectDir,
+    executionMigrationBlockedReason: '仓库处于 merge 中间状态',
+  }), 'p1');
+  const provider = new FakeProvider([
+    {
+      text: '',
+      toolCalls: [{
+        id: 'blocked-write',
+        name: 'write',
+        input: { path: 'blocked-write.ts', content: '不应写入' },
+      }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+    {
+      text: '已停止',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+  ]);
+  const registry = new FakeRegistry();
+  registry.set('p1', provider);
+
+  const result = await new AgentRuntime(registry as any).runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    { autoApprove: 'always' },
+  );
+
+  const toolMessage = provider.chatCalls
+    .flat()
+    .find((message) => message.role === 'tool');
+  assert.equal(result.success, true);
+  assert.match(toolMessage?.content ?? '', /仓库迁移.*阻断.*拒绝执行.*文件工具/);
+  assert.equal(existsSync(blockedPath), false);
+})
+
+test('runTask:已绑定 CLI 失败终态由迟到调用投影且不启动新 attempt', async () => {
+  const baseCommit = 'a'.repeat(40);
+  const verificationCommands = [{
+    command: '/usr/bin/npm',
+    args: ['test'],
+    timeoutMs: 60_000,
+  }];
+  const db = getDB();
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'cli-tool-1',
+    'managed-cli',
+    'cli',
+    '受管 CLI',
+    JSON.stringify({
+      command: '/bin/echo',
+      argsTemplate: '{{prompt}}',
+    }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+  db.prepare('UPDATE tasks SET attempts = 2, workflow_node_id = ? WHERE id = ?')
+    .run('build', 't1');
+  db.prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    workflowSnapshot: {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'build',
+          type: 'stage',
+          stage: 'dev',
+          name: '构建',
+          description: '',
+          agentId: 'a1',
+          inputNodeIds: [],
+          prompt: '实现功能',
+          verificationCommands,
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-build', source: 'start', target: 'build', type: 'default' },
+        { id: 'build-end', source: 'build', target: 'end', type: 'default' },
+      ],
+    },
+  }), 'p1');
+  new RepositoryBindingRepo().create({
+    id: 'binding-1',
+    projectId: 'p1',
+    repositoryRoot: projectDir,
+    repositoryIdentity: 'repository-identity',
+  });
+  const startCalls: any[] = [];
+  const generatedFailureReports: any[] = [];
+  let terminalRun: any = null;
+  const rt = new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey(idempotencyKey: string) {
+        assert.equal(idempotencyKey, 'task:t1:attempt:2');
+        return terminalRun;
+      },
+      async start(input: any) {
+        startCalls.push(input);
+        terminalRun = {
+            id: 'run-1',
+          projectId: 'p1',
+          workflowNodeId: 'build',
+          agentId: 'a1',
+          executorId: 'cli-tool-1',
+          repositoryBindingId: 'binding-1',
+          idempotencyKey: input.idempotencyKey,
+          baseCommit,
+            managedBranch: 'agent/p1/run-1',
+          worktreePath: join(projectDir, 'managed'),
+            status: 'failed',
+          permissionSnapshot: {},
+          reviewStatus: 'pending',
+          cleanupStatus: 'pending',
+          cleanupBranchHead: null,
+          cleanupOwner: null,
+          cleanupLeaseUntil: null,
+          createdAt: 1,
+          updatedAt: 2,
+            error: '验证命令失败',
+        };
+        return terminalRun;
+      },
+    },
+    repositoryManager: {
+      async inspectRepository(repositoryRoot: string) {
+        assert.equal(repositoryRoot, projectDir);
+        return {
+          root: projectDir,
+          commonDir: join(projectDir, '.git'),
+          identity: 'repository-identity',
+          head: baseCommit,
+          branch: 'main',
+          dirty: false,
+          operationInProgress: null,
+        };
+      },
+    },
+    artifacts: {
+      listByExecutionRunAndProject(projectId: string, runId: string) {
+        assert.equal(projectId, 'p1');
+        if (runId === 'run-1') return generatedFailureReports;
+        return [{
+          id: 'test-1',
+          projectId: 'p1',
+          executionRunId: runId,
+          type: 'test_report',
+          path: `projects/p1/artifacts/${runId}/test-report.json`,
+          sizeBytes: 64,
+          metadata: { status: 'passed' },
+          createdAt: 2,
+        }];
+      },
+      async writeJson(input: any) {
+        const artifact = {
+          id: 'test-failed',
+          projectId: input.projectId,
+          executionRunId: input.executionRunId,
+          type: input.type,
+          path: `projects/p1/artifacts/${input.executionRunId}/${input.fileName}`,
+          sizeBytes: 64,
+          metadata: input.metadata,
+          createdAt: 2,
+        };
+        generatedFailureReports.push(artifact);
+        return artifact;
+      },
+    },
+  });
+
+  const failed = await rt.runTask(
+    makeTask({ workflowNodeId: 'build', attempts: 2 }),
+    makeAgent({
+      executor: 'cli',
+      cliTool: 'managed-cli',
+      cliModel: 'test-model',
+    }),
+    projectDir,
+    'project:p1',
+    {},
+  );
+  const messagesAfterWinner = new MessageRepo().listByProject('p1').length;
+  const result = await rt.runTask(
+    makeTask({ workflowNodeId: 'build', attempts: 2 }),
+    makeAgent({
+      executor: 'cli',
+      cliTool: 'managed-cli',
+      cliModel: 'test-model',
+    }),
+    projectDir,
+    'project:p1',
+    {},
+  );
+
+  assert.equal(failed.success, false);
+  assert.deepEqual(failed.artifactIds, ['test-failed']);
+  assert.match(failed.outputSummary, /状态: 失败/);
+  assert.equal(generatedFailureReports[0]?.metadata.failureSummary, '验证命令失败');
+  assert.equal(result.success, false);
+  assert.equal(result.executionRunId, 'run-1');
+  assert.deepEqual(result.artifactIds, ['test-failed']);
+  assert.deepEqual(result.outputFiles, ['artifact:test-failed']);
+  assert.equal(startCalls.length, 1);
+  assert.equal(startCalls[0]?.baseCommit, baseCommit);
+  assert.equal(startCalls[0]?.idempotencyKey, 'task:t1:attempt:2');
+  assert.equal(startCalls[0]?.executorId, 'cli-tool-1');
+  assert.deepEqual(startCalls[0]?.verificationCommands, verificationCommands);
+  assert.equal(new TaskRepo().get('t1')?.attempts, 3);
+  assert.equal(new MessageRepo().listByProject('p1').length, messagesAfterWinner);
+})
+
+test('runTask:跨进程运行冲突只传播运行中信号且胜者完成后 attempts 不增', async () => {
+  const baseCommit = 'a'.repeat(40);
+  const verificationCommands = [{
+    command: '/usr/bin/npm',
+    args: ['test'],
+    timeoutMs: 60_000,
+  }];
+  const db = getDB();
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'cli-tool-1',
+    'managed-cli',
+    'cli',
+    '受管 CLI',
+    JSON.stringify({
+      command: '/bin/echo',
+      argsTemplate: '{{prompt}}',
+    }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+  db.prepare('UPDATE tasks SET workflow_node_id = ? WHERE id = ?')
+    .run('build', 't1');
+  db.prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    workflowSnapshot: {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'build',
+          type: 'stage',
+          stage: 'dev',
+          name: '构建',
+          description: '',
+          agentId: 'a1',
+          inputNodeIds: [],
+          prompt: '实现功能',
+          verificationCommands,
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-build', source: 'start', target: 'build', type: 'default' },
+        { id: 'build-end', source: 'build', target: 'end', type: 'default' },
+      ],
+    },
+  }), 'p1');
+  new RepositoryBindingRepo().create({
+    id: 'binding-1',
+    projectId: 'p1',
+    repositoryRoot: projectDir,
+    repositoryIdentity: 'repository-identity',
+  });
+
+  let resolveWinnerStarted!: () => void;
+  const winnerStarted = new Promise<void>((resolve) => {
+    resolveWinnerStarted = resolve;
+  });
+  let resolveWinner!: () => void;
+  const releaseWinner = new Promise<void>((resolve) => {
+    resolveWinner = resolve;
+  });
+  const completedRun = {
+    id: 'run-winner',
+    projectId: 'p1',
+    workflowNodeId: 'build',
+    agentId: 'a1',
+    executorId: 'cli-tool-1',
+    repositoryBindingId: 'binding-1',
+    idempotencyKey: 'task:t1:attempt:0',
+    baseCommit,
+    managedBranch: 'agent/p1/run-winner',
+    worktreePath: join(projectDir, 'managed'),
+    status: 'completed' as const,
+    permissionSnapshot: {},
+    reviewStatus: 'pending' as const,
+    cleanupStatus: 'pending' as const,
+    cleanupBranchHead: null,
+    cleanupOwner: null,
+    cleanupLeaseUntil: null,
+    startedAt: 1,
+    completedAt: 2,
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  const repositoryManager = {
+    async inspectRepository() {
+      return {
+        root: projectDir,
+        commonDir: join(projectDir, '.git'),
+        identity: 'repository-identity',
+        head: baseCommit,
+        branch: 'main',
+        dirty: false,
+        operationInProgress: null,
+      };
+    },
+  };
+  const artifacts = {
+    listByExecutionRunAndProject(projectId: string, runId: string) {
+      assert.equal(projectId, 'p1');
+      if (runId !== 'run-winner') return [];
+      return [{
+        id: 'test-winner',
+        projectId: 'p1',
+        executionRunId: runId,
+        type: 'test_report' as const,
+        path: `projects/p1/artifacts/${runId}/test-report.json`,
+        sizeBytes: 64,
+        metadata: { status: 'passed' },
+        createdAt: 2,
+      }];
+    },
+    async writeJson() {
+      throw new Error('运行冲突不得创建失败 Artifact');
+    },
+  };
+  const winner = new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey() {
+        return null;
+      },
+      async start() {
+        resolveWinnerStarted();
+        await releaseWinner;
+        return completedRun;
+      },
+    },
+    repositoryManager,
+    artifacts,
+  });
+  const observer = new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey() {
+        return {
+          ...completedRun,
+          status: 'running' as const,
+          completedAt: undefined,
+        };
+      },
+      async start() {
+        throw new Error('观察者不得重新进入 start');
+      },
+    },
+    repositoryManager,
+    artifacts,
+  });
+  const agent = makeAgent({
+    executor: 'cli',
+    cliTool: 'managed-cli',
+    cliModel: 'test-model',
+  });
+  const task = makeTask({ workflowNodeId: 'build' });
+
+  const winning = winner.runTask(task, agent, projectDir, 'project:p1', {});
+  await winnerStarted;
+  await assert.rejects(
+    observer.runTask(task, agent, projectDir, 'project:p1', {}),
+    (error: Error & { existingRunId?: string; status?: string }) => {
+      assert.ok(error instanceof ExecutionAlreadyRunningError);
+      assert.equal(error.existingRunId, 'run-winner');
+      assert.equal(error.status, 'running');
+      return true;
+    },
+  );
+  const duringConflict = new TaskRepo().get('t1');
+  assert.equal(duringConflict?.status, 'running');
+  assert.equal(duringConflict?.attempts, 0);
+  assert.equal(new DeliverableRepo().listByProject('p1').length, 0);
+  const agentStatus = new AgentStatusRepo().getAll()[0];
+  assert.equal(agentStatus?.status, 'busy');
+  assert.equal(agentStatus?.currentTaskId, 't1');
+
+  resolveWinner();
+  const result = await winning;
+  const completed = new TaskRepo().get('t1');
+  assert.equal(result.success, true);
+  assert.equal(completed?.status, 'done');
+  assert.equal(completed?.attempts, 0);
+  assert.equal(completed?.error, undefined);
+})
+
+test('runTask:迟到观察者按项目和运行投影 Artifact，忽略历史错配记录', async () => {
+  const { baseCommit } = seedManagedCliTask();
+  const staleTask = makeTask({ workflowNodeId: 'build' });
+  const taskRepo = new TaskRepo();
+  taskRepo.updateStatus(staleTask.id, 'running');
+  taskRepo.recordResult(staleTask.id, {
+    outputFiles: ['artifact:test-winner'],
+    outputSummary: '胜者已完成',
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 10,
+  }, 0);
+  const messagesBefore = new MessageRepo().listByProject('p1').length;
+  let starts = 0;
+  let artifactWrites = 0;
+  const completedRun = {
+    id: 'run-winner',
+    projectId: 'p1',
+    workflowNodeId: 'build',
+    agentId: 'a1',
+    executorId: 'cli-tool-1',
+    repositoryBindingId: 'binding-1',
+    idempotencyKey: 'task:t1:attempt:0',
+    baseCommit,
+    managedBranch: 'agent/p1/run-winner',
+    worktreePath: join(projectDir, 'managed'),
+    status: 'completed' as const,
+    permissionSnapshot: {},
+    reviewStatus: 'pending' as const,
+    cleanupStatus: 'pending' as const,
+    cleanupBranchHead: null,
+    cleanupOwner: null,
+    cleanupLeaseUntil: null,
+    startedAt: 1,
+    completedAt: 11,
+    createdAt: 1,
+    updatedAt: 11,
+  };
+  const result = await new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey(idempotencyKey: string) {
+        assert.equal(idempotencyKey, 'task:t1:attempt:0');
+        return completedRun;
+      },
+      async start() {
+        starts += 1;
+        throw new Error('迟到观察者不得重新进入 start');
+      },
+    },
+    repositoryManager: {
+      async inspectRepository() {
+        return {
+          root: projectDir,
+          commonDir: join(projectDir, '.git'),
+          identity: 'repository-identity',
+          head: baseCommit,
+          branch: 'main',
+          dirty: false,
+          operationInProgress: null,
+        };
+      },
+    },
+    artifacts: {
+      listByExecutionRun() {
+        return [
+          {
+            id: 'test-wrong-project',
+            projectId: 'p2',
+            executionRunId: 'run-winner',
+            type: 'test_report' as const,
+            path: 'projects/p2/artifacts/run-winner/test-report.json',
+            sizeBytes: 64,
+            metadata: { status: 'failed' },
+            createdAt: 10,
+          },
+          {
+            id: 'test-winner',
+            projectId: 'p1',
+            executionRunId: 'run-winner',
+            type: 'test_report' as const,
+            path: 'projects/p1/artifacts/run-winner/test-report.json',
+            sizeBytes: 64,
+            metadata: { status: 'passed' },
+            createdAt: 11,
+          },
+        ];
+      },
+      listByExecutionRunAndProject(projectId: string, runId: string) {
+        assert.equal(projectId, 'p1');
+        assert.equal(runId, 'run-winner');
+        return [{
+          id: 'test-winner',
+          projectId: 'p1',
+          executionRunId: 'run-winner',
+          type: 'test_report' as const,
+          path: 'projects/p1/artifacts/run-winner/test-report.json',
+          sizeBytes: 64,
+          metadata: { status: 'passed' },
+          createdAt: 11,
+        }];
+      },
+      async writeJson() {
+        artifactWrites += 1;
+        throw new Error('迟到观察者不得写 Artifact');
+      },
+    } as any,
+  }).runTask(
+    staleTask,
+    makeAgent({ executor: 'cli', cliTool: 'managed-cli', cliModel: 'test-model' }),
+    projectDir,
+    'project:p1',
+    {},
+  );
+
+  const completedTask = taskRepo.get(staleTask.id);
+  assert.equal(result.success, true);
+  assert.equal(result.executionRunId, 'run-winner');
+  assert.deepEqual(result.artifactIds, ['test-winner']);
+  assert.equal(completedTask?.status, 'done');
+  assert.equal(completedTask?.attempts, 0);
+  assert.equal(completedTask?.outputSummary, '胜者已完成');
+  assert.equal(starts, 0);
+  assert.equal(artifactWrites, 0);
+  assert.equal(new MessageRepo().listByProject('p1').length, messagesBefore);
+})
+
+test('runTask:终态 task 没有对应 execution run 时不启动任何新执行', async () => {
+  seedManagedCliTask();
+  const staleTask = makeTask({ workflowNodeId: 'build' });
+  const taskRepo = new TaskRepo();
+  taskRepo.updateStatus(staleTask.id, 'running');
+  taskRepo.recordResult(staleTask.id, {
+    outputFiles: [],
+    outputSummary: '任务已由其他路径完成',
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 10,
+  }, 0);
+  let starts = 0;
+  let inspections = 0;
+  const result = await new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey() {
+        return null;
+      },
+      async start() {
+        starts += 1;
+        throw new Error('终态 task 不得创建新执行');
+      },
+    },
+    repositoryManager: {
+      async inspectRepository() {
+        inspections += 1;
+        throw new Error('终态 task 不得重新检查仓库并启动执行');
+      },
+    },
+    artifacts: {
+      listByExecutionRunAndProject: () => [],
+      async writeJson() {
+        throw new Error('终态 task 不得写 Artifact');
+      },
+    },
+  }).runTask(
+    staleTask,
+    makeAgent({ executor: 'cli', cliTool: 'managed-cli', cliModel: 'test-model' }),
+    projectDir,
+    'project:p1',
+    {},
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(result.outputSummary, '任务已由其他路径完成');
+  assert.equal(taskRepo.get(staleTask.id)?.status, 'done');
+  assert.equal(starts, 0);
+  assert.equal(inspections, 0);
+})
+
+test('runTask:迟到观察者重复投影 failed run 不回退且 attempts 只增一次', async () => {
+  const { baseCommit } = seedManagedCliTask();
+  const staleTask = makeTask({ workflowNodeId: 'build' });
+  const taskRepo = new TaskRepo();
+  taskRepo.updateStatus(staleTask.id, 'running');
+  taskRepo.recordResult(staleTask.id, {
+    outputFiles: ['artifact:test-failed'],
+    outputSummary: '胜者失败结果',
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 10,
+    error: '验证命令失败',
+  }, 0);
+  const messagesBefore = new MessageRepo().listByProject('p1').length;
+  let starts = 0;
+  let artifactWrites = 0;
+  const failedRun = {
+    id: 'run-failed',
+    projectId: 'p1',
+    workflowNodeId: 'build',
+    agentId: 'a1',
+    executorId: 'cli-tool-1',
+    repositoryBindingId: 'binding-1',
+    idempotencyKey: 'task:t1:attempt:0',
+    baseCommit,
+    managedBranch: 'agent/p1/run-failed',
+    worktreePath: join(projectDir, 'managed'),
+    status: 'failed' as const,
+    permissionSnapshot: {},
+    reviewStatus: 'pending' as const,
+    cleanupStatus: 'pending' as const,
+    cleanupBranchHead: null,
+    cleanupOwner: null,
+    cleanupLeaseUntil: null,
+    startedAt: 1,
+    completedAt: 11,
+    error: '验证命令失败',
+    createdAt: 1,
+    updatedAt: 11,
+  };
+  const runtime = new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey(idempotencyKey: string) {
+        assert.equal(idempotencyKey, 'task:t1:attempt:0');
+        return failedRun;
+      },
+      async start() {
+        starts += 1;
+        throw new Error('迟到观察者不得重新进入 start');
+      },
+    },
+    repositoryManager: {
+      async inspectRepository() {
+        return {
+          root: projectDir,
+          commonDir: join(projectDir, '.git'),
+          identity: 'repository-identity',
+          head: baseCommit,
+          branch: 'main',
+          dirty: false,
+          operationInProgress: null,
+        };
+      },
+    },
+    artifacts: {
+      listByExecutionRunAndProject(projectId: string, runId: string) {
+        assert.equal(projectId, 'p1');
+        assert.equal(runId, 'run-failed');
+        return [{
+          id: 'test-failed',
+          projectId: 'p1',
+          executionRunId: 'run-failed',
+          type: 'test_report' as const,
+          path: 'projects/p1/artifacts/run-failed/test-report.json',
+          sizeBytes: 64,
+          metadata: {
+            status: 'failed',
+            failureSummary: '验证命令失败',
+          },
+          createdAt: 11,
+        }];
+      },
+      async writeJson() {
+        artifactWrites += 1;
+        throw new Error('迟到观察者不得写 Artifact');
+      },
+    },
+  });
+  const agent = makeAgent({
+    executor: 'cli',
+    cliTool: 'managed-cli',
+    cliModel: 'test-model',
+  });
+
+  const first = await runtime.runTask(staleTask, agent, projectDir, 'project:p1', {});
+  const second = await runtime.runTask(staleTask, agent, projectDir, 'project:p1', {});
+
+  const failedTask = taskRepo.get(staleTask.id);
+  assert.equal(first.success, false);
+  assert.equal(second.success, false);
+  assert.equal(first.executionRunId, 'run-failed');
+  assert.deepEqual(first.artifactIds, ['test-failed']);
+  assert.equal(failedTask?.status, 'failed');
+  assert.equal(failedTask?.attempts, 1);
+  assert.equal(failedTask?.outputSummary, '胜者失败结果');
+  assert.equal(starts, 0);
+  assert.equal(artifactWrites, 0);
+  assert.equal(new MessageRepo().listByProject('p1').length, messagesBefore);
+})
+
+test('runTask:已绑定 CLI 节点缺少持久化验证命令时拒绝执行', async () => {
+  const db = getDB();
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'cli-tool-1',
+    'managed-cli',
+    'cli',
+    '受管 CLI',
+    JSON.stringify({
+      command: '/bin/echo',
+      argsTemplate: '{{prompt}}',
+    }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+  db.prepare('UPDATE tasks SET workflow_node_id = ? WHERE id = ?')
+    .run('build', 't1');
+  db.prepare('UPDATE projects SET metadata = ? WHERE id = ?').run(JSON.stringify({
+    workflowSnapshot: {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'build',
+          type: 'stage',
+          stage: 'dev',
+          name: '构建',
+          description: '',
+          agentId: 'a1',
+          inputNodeIds: [],
+          prompt: '实现功能',
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-build', source: 'start', target: 'build', type: 'default' },
+        { id: 'build-end', source: 'build', target: 'end', type: 'default' },
+      ],
+    },
+  }), 'p1');
+  new RepositoryBindingRepo().create({
+    id: 'binding-1',
+    projectId: 'p1',
+    repositoryRoot: projectDir,
+    repositoryIdentity: 'repository-identity',
+  });
+  let starts = 0;
+  const rt = new AgentRuntime(new FakeRegistry() as any, fakeHome, {
+    executionService: {
+      getByIdempotencyKey() {
+        return null;
+      },
+      async start() {
+        starts += 1;
+        throw new Error('不应执行');
+      },
+    },
+    repositoryManager: {
+      async inspectRepository() {
+        throw new Error('不应检查仓库');
+      },
+    },
+    artifacts: {
+      listByExecutionRunAndProject: () => [],
+      async writeJson() {
+        throw new Error('不应写入 Artifact');
+      },
+    },
+  });
+
+  const result = await rt.runTask(
+    makeTask({ workflowNodeId: 'build' }),
+    makeAgent({ executor: 'cli', cliTool: 'managed-cli', cliModel: 'test-model' }),
+    projectDir,
+  );
+
+  assert.equal(result.success, false);
+  assert.match(result.error ?? '', /验证命令/);
+  assert.equal(starts, 0);
+})
+
+test("runTask:已绑定仓库缺少 authorizer 时不回退 autoApprove='always'", async () => {
+  new RepositoryBindingRepo().create({
+    id: 'binding-llm',
+    projectId: 'p1',
+    repositoryRoot: projectDir,
+    repositoryIdentity: 'repo-llm',
+  });
+  const reg = new FakeRegistry();
+  let toolResult = '';
+  reg.set('p1', {
+    async chat(req: any): Promise<ChatResponse> {
+      const previous = [...req.messages].reverse().find((item: any) => item.role === 'tool');
+      if (previous) {
+        toolResult = previous.content;
+        return {
+          text: '已停止',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 0, outputTokens: 0 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [{
+          id: 'tc1',
+          name: 'write',
+          input: { path: 'bound-without-authorizer.ts', content: 'x' },
+        }],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    },
+  });
+
+  const result = await new AgentRuntime(reg as any).runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    { autoApprove: 'always' },
+  );
+
+  assert.equal(result.success, true);
+  assert.match(toolResult, /已绑定 Git 仓库.*授权器.*拒绝/);
+  assert.equal(existsSync(join(projectDir, 'bound-without-authorizer.ts')), false);
+})
+
+test('runTask:普通 LLM 内置工具执行前等待统一 authorize', async () => {
+  const reg = new FakeRegistry();
+  reg.set('p1', new FakeProvider([
+    {
+      text: '',
+      toolCalls: [{
+        id: 'tc1',
+        name: 'write',
+        input: { path: 'authorized.ts', content: 'x' },
+      }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+    {
+      text: '完成',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+  ]));
+  const authorizeCalls: any[] = [];
+  let resolveAuthorization!: (decision: 'allow') => void;
+  const authorization = new Promise<'allow'>((resolve) => {
+    resolveAuthorization = resolve;
+  });
+  const rt = new AgentRuntime(reg as any);
+  const pending = rt.runTask(makeTask(), makeAgent(), projectDir, 'general', {
+    autoApprove: 'always',
+    authorize: async (permission, operation) => {
+      authorizeCalls.push({ permission, operation });
+      return authorization;
+    },
+  });
+
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(existsSync(join(projectDir, 'authorized.ts')), false);
+  resolveAuthorization('allow');
+  const result = await pending;
+
+  assert.equal(result.success, true);
+  assert.deepEqual(authorizeCalls, [{
+    permission: 'workspace.write',
+    operation: {
+      toolName: 'write',
+      input: { path: 'authorized.ts', content: 'x' },
+    },
+  }]);
+  assert.equal(existsSync(join(projectDir, 'authorized.ts')), true);
+})
+
+test('runTask:authorize deny 返回真实权限错误且不执行工具', async () => {
+  const reg = new FakeRegistry();
+  let toolResult = '';
+  reg.set('p1', {
+    async chat(req: any): Promise<ChatResponse> {
+      const previous = [...req.messages].reverse().find((item: any) => item.role === 'tool');
+      if (previous) {
+        toolResult = previous.content;
+        return {
+          text: '已停止',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 0, outputTokens: 0 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [{
+          id: 'tc1',
+          name: 'write',
+          input: { path: 'denied.ts', content: 'x' },
+        }],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    },
+  });
+  const result = await new AgentRuntime(reg as any).runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    {
+      autoApprove: 'always',
+      authorize: async () => 'deny',
+    },
+  );
+
+  assert.equal(result.success, true);
+  assert.match(toolResult, /权限 workspace\.write 已禁止/);
+  assert.equal(existsSync(join(projectDir, 'denied.ts')), false);
+})
+
+test('runTask:unknown tool 默认拒绝且不进入 authorize', async () => {
+  const reg = new FakeRegistry();
+  let authorizeCalls = 0;
+  let toolResult = '';
+  reg.set('p1', {
+    async chat(req: any): Promise<ChatResponse> {
+      const previous = [...req.messages].reverse().find((item: any) => item.role === 'tool');
+      if (previous) {
+        toolResult = previous.content;
+        return {
+          text: '已停止',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 0, outputTokens: 0 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [{ id: 'tc1', name: '__proto__', input: {} }],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    },
+  });
+  await new AgentRuntime(reg as any).runTask(
+    makeTask(),
+    makeAgent(),
+    projectDir,
+    'general',
+    {
+      authorize: async () => {
+        authorizeCalls += 1;
+        return 'allow';
+      },
+    },
+  );
+
+  assert.equal(authorizeCalls, 0);
+  assert.match(toolResult, /未知工具权限映射/);
+})
+
+test('runTask:自定义 HTTP 工具按 Connector ID 授权', async () => {
+  const db = getDB();
+  db.prepare(
+    `INSERT INTO custom_tools (id, name, type, description, config, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'http-connector',
+    'publish-preview',
+    'http',
+    '测试 Connector',
+    JSON.stringify({ url: 'https://example.com/', method: 'POST' }),
+    1,
+    Date.now(),
+    Date.now(),
+  );
+  reloadCustomTools();
+  const reg = new FakeRegistry();
+  let permission = '';
+  reg.set('p1', new FakeProvider([
+    {
+      text: '',
+      toolCalls: [{
+        id: 'tc1',
+        name: 'publish-preview',
+        input: { value: 'x' },
+      }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+    {
+      text: '已拒绝',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      usage: { inputTokens: 0, outputTokens: 0 },
+    },
+  ]));
+
+  await new AgentRuntime(reg as any).runTask(
+    makeTask(),
+    makeAgent({ tools: ['publish-preview'] }),
+    projectDir,
+    'general',
+    {
+      authorize: async (requested) => {
+        permission = requested;
+        return 'deny';
+      },
+    },
+  );
+
+  assert.equal(permission, 'connector.invoke:http-connector');
+})

@@ -104,3 +104,12 @@ test('useWebSocket 忽略已替换或已卸载连接的迟到事件', () => {
   assert.match(webSocketSource, /wsRef\.current = null;/);
   assert.match(webSocketSource, /ws\?\.close\(\);/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('项目页只把当前项目运行事件交给审查面板', () => {
+  assert.match(boardSource, /<ExecutionReviewPanel/);
+  assert.match(boardSource, /projectId=\{projectId\}/);
+  assert.match(boardSource, /lastEvent=\{lastEvent\}/);
+  assert.match(boardSource, /connectionGeneration=\{connectionGeneration\}/);
+  assert.match(appSource, /connectionGeneration=\{connectionGeneration\}/);
+})

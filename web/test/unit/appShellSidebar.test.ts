@@ -122,3 +122,5 @@ test('Operational Studio shell uses pane borders and restrained backgrounds', ()
   assert.match(cssSource, /\.app-sidebar__nav-item\[aria-current='page'\]::before/);
   assert.doesNotMatch(cssSource, /border-radius:\s*(?:9|[1-9]\d+)px/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

@@ -133,3 +133,11 @@ test('API 类型支持项目 mode 和 agent 消息类型', () => {
   assert.match(apiSource, /mode\?: 'creative' \| 'solo'/);
   assert.match(apiSource, /'message' \| 'system' \| 'agent' \| 'tool' \| 'thought'/);
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的辅助声明 ====
+const boardSource = readFileSync(
+  new URL('../../src/components/KanbanBoard.tsx', import.meta.url),
+  'utf8',
+);
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====

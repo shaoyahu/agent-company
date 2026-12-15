@@ -1114,3 +1114,32 @@ test('不存在资源映射 404，hostile 会话 id 映射中文 400', async () 
     assert.match(response.json().error, /会话 id/);
   }
 });
+
+// ==== 由 feat/local-repo-execution 合并引入的用例 ====
+test('新人类消息只解除 limit 自动暂停，不解除 manual 暂停', async () => {
+  const limited = await createGroup();
+  repo.setConversationPaused(limited.id, true, 'limit');
+  const resumeLimited = await app.inject({
+    method: 'POST',
+    url: `/api/conversations/${limited.id}/messages`,
+    payload: { content: '继续讨论' },
+  });
+  assert.equal(resumeLimited.statusCode, 200, resumeLimited.body);
+  assert.equal(repo.get(limited.id)?.paused, false);
+  assert.equal(repo.get(limited.id)?.pauseReason, undefined);
+  assert.ok(runtimeHooks.includes(`resume-conversation:${limited.id}`));
+
+  runtimeHooks = [];
+  const manual = await createGroup();
+  repo.setConversationPaused(manual.id, true, 'manual');
+  const keepManual = await app.inject({
+    method: 'POST',
+    url: `/api/conversations/${manual.id}/messages`,
+    payload: { content: '这条消息不能解除手动暂停' },
+  });
+  assert.equal(keepManual.statusCode, 200, keepManual.body);
+  assert.equal(repo.get(manual.id)?.paused, true);
+  assert.equal(repo.get(manual.id)?.pauseReason, 'manual');
+  assert.ok(!runtimeHooks.includes(`resume-conversation:${manual.id}`));
+  assert.equal(repo.hasPending(manual.id, 'agent-a'), true);
+})
