@@ -30,6 +30,12 @@ export function truncateAll() {
   const db = getDB();
   // 按外键依赖顺序清理,保留 schema。
   for (const t of [
+    'execution_events',
+    'approval_requests',
+    'deliverables',
+    'execution_runs',
+    'permission_policies',
+    'repository_bindings',
     'conversation_deliveries',
     'conversation_messages',
     'conversation_members',

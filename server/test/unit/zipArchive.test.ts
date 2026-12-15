@@ -30,3 +30,14 @@ test('readZip 拒绝包含非法路径的备份包', () => {
 
   assert.throws(() => readZip(patched), /非法备份路径|ZIP/);
 });
+
+test('readZip 拒绝超过条目上限的备份包', () => {
+  const zip = createZip(
+    Array.from({ length: 10_001 }, (_, index) => ({
+      path: `skills/user/demo/file-${index}.txt`,
+      data: '',
+    })),
+  );
+
+  assert.throws(() => readZip(zip), /文件数不能超过/);
+});

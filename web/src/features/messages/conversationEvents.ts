@@ -1,10 +1,16 @@
 import type {
   ConversationDetail,
+  ExecutionSocketEvent,
   ConversationMessage,
   ConversationSocketEvent,
   ConversationSummary,
   ParticipantState,
 } from '../../api/client';
+import {
+  parsePublicApproval,
+  parsePublicExecutionEvent,
+  parsePublicExecutionRun,
+} from '../execution/executionDtos';
 import { mergeConversationMessage } from './messageModel';
 
 export type { ConversationSocketEvent } from '../../api/client';
@@ -60,7 +66,10 @@ export type LegacySocketEvent = {
   [key: string]: any;
 };
 
-export type SocketEvent = ConversationSocketEvent | LegacySocketEvent;
+export type SocketEvent =
+  | ConversationSocketEvent
+  | ExecutionSocketEvent
+  | LegacySocketEvent;
 
 export interface ParticipantStateSnapshot {
   state: ParticipantState;
@@ -114,6 +123,42 @@ function isConversationMessage(value: unknown): value is ConversationMessage {
     && value.createdAt >= 0;
 }
 
+export function parseExecutionSocketEvent(
+  value: unknown,
+): ExecutionSocketEvent | null {
+  if (!isRecord(value) || typeof value.type !== 'string') return null;
+  if (value.type === 'execution_updated') {
+    const run = parsePublicExecutionRun(value.run);
+    return run ? { type: 'execution_updated', run } : null;
+  }
+  if (value.type === 'execution_event') {
+    if (!isSafeSocketId(value.projectId) || !isSafeSocketId(value.runId)) {
+      return null;
+    }
+    const event = parsePublicExecutionEvent(value.event, value.runId);
+    return event
+      ? {
+          type: 'execution_event',
+          projectId: value.projectId,
+          runId: value.runId,
+          event,
+        }
+      : null;
+  }
+  if (value.type === 'approval_requested') {
+    if (!isSafeSocketId(value.projectId)) return null;
+    const approval = parsePublicApproval(value.approval);
+    return approval
+      ? {
+          type: 'approval_requested',
+          projectId: value.projectId,
+          approval,
+        }
+      : null;
+  }
+  return null;
+}
+
 export function parseConversationSocketEvent(
   value: unknown,
 ): ConversationSocketEvent | null {
@@ -165,9 +210,18 @@ export function parseWebSocketData(data: unknown): SocketEvent | null {
   if (value.type.startsWith('conversation_')) {
     return parseConversationSocketEvent(value);
   }
-  return LEGACY_EVENT_TYPES.has(value.type)
-    ? value as unknown as LegacySocketEvent
-    : null;
+  if (
+    value.type === 'execution_updated'
+    || value.type === 'execution_event'
+    || value.type === 'approval_requested'
+  ) {
+    return parseExecutionSocketEvent(value);
+  }
+  if (LEGACY_EVENT_TYPES.has(value.type)) {
+    return value as unknown as LegacySocketEvent;
+  }
+  console.debug('[websocket] 已忽略未知事件', value.type);
+  return null;
 }
 
 function sortConversationSummaries(

@@ -5,6 +5,7 @@ import { useWebSocket } from '../../hooks/useWebSocket';
 import { useToast } from '../ui/Toast';
 import { useConfirm } from '../ui/useConfirm';
 import { Select } from '../ui/Select';
+import { MarkdownText } from '../ui/MarkdownText';
 
 interface Message {
   id: string;
@@ -57,9 +58,8 @@ const TAB_PROMPT = {
 
 const SUGGESTED = {
   tools: [
-    '帮我创建一个 shell tool,用来 git commit 带 message',
     '我想调 webhook 通知 Slack,帮我建一个 HTTP tool',
-    'shell tool 怎么写?给我个模板',
+    '帮我创建一个 Prompt tool，把输入整理为简洁的周报',
   ],
   skills: [
     '帮我写一个 brand-voice skill,定义我们的文案风格',
@@ -516,12 +516,13 @@ function MessageBubble({ msg }: { msg: Message }) {
               borderRadius: 'var(--ui-radius)',
               fontSize: 13,
               lineHeight: 1.6,
-              whiteSpace: 'pre-wrap',
               wordBreak: 'break-word',
               color: msg.status === 'error' ? 'var(--danger)' : 'var(--text)',
             }}
           >
-            {msg.content}
+            {msg.status === 'error'
+              ? msg.content
+              : <MarkdownText value={msg.content} className="helper-drawer__markdown" />}
           </div>
           {msg.toolCalls && msg.toolCalls.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '0 4px' }}>

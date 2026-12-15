@@ -45,7 +45,7 @@ export function ChatInputBox({ company, onCreated }: {
   const [creating, setCreating] = useState(false);
   const [projectMode, setProjectMode] = useState<'creative' | 'solo'>('creative');
     const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
-    const [workflowId, setWorkflowId] = useState('standard');
+    const [workflowId, setWorkflowId] = useState('');
   const [thinking, setThinking] = useState(true);
   const [autoApprove, setAutoApprove] = useState<'always' | 'never' | 'prompt'>('always');
   // 球球 review 2026-08-16 追问:选的是 agent,不是 model
@@ -103,11 +103,11 @@ export function ChatInputBox({ company, onCreated }: {
       api.workflows().then((d) => {
         setWorkflows(d.workflows);
         if (!d.workflows.some(w => w.id === workflowId)) {
-          setWorkflowId(d.workflows[0]?.id ?? 'standard');
+          setWorkflowId(d.workflows[0]?.id ?? '');
         }
       }).catch(() => {
         setWorkflows([]);
-        setWorkflowId('standard');
+        setWorkflowId('');
       });
     }, []);
 
@@ -699,8 +699,16 @@ function AgentMenu({
 
 type WorkflowMenuItem = Pick<
   WorkflowDefinition,
-  'id' | 'name' | 'description' | 'stages' | 'builtIn'
+  'id' | 'name' | 'description' | 'graph' | 'builtIn'
 >;
+
+function workflowStageLabels(graph: WorkflowDefinition['graph']): string[] {
+  const stages = graph.nodes
+    .filter((node): node is Extract<typeof node, { type: 'stage' }> => node.type === 'stage')
+    .map(node => node.name?.trim() || node.stage)
+    .filter(Boolean);
+  return stages.length > 0 ? stages : ['无阶段'];
+}
 
 function WorkflowMenu({
   workflows,
@@ -720,16 +728,6 @@ function WorkflowMenu({
     document.addEventListener('mousedown', off);
     return () => document.removeEventListener('mousedown', off);
   }, [onClose]);
-
-  const items: WorkflowMenuItem[] = workflows.length > 0
-    ? workflows
-    : [{
-      id: 'standard',
-      name: '标准公司开发流程',
-      description: 'PRD → 设计 → 研发 → QA → 交付',
-      stages: ['prd', 'design', 'dev', 'qa', 'delivery'],
-      builtIn: true,
-    }];
 
   return (
     <div
@@ -762,7 +760,17 @@ function WorkflowMenu({
       >
         公司开发流程
       </div>
-      {items.map(w => {
+      {workflows.length === 0 ? (
+        <div
+          style={{
+            padding: '8px 10px 10px',
+            fontSize: 12,
+            color: 'var(--subtle)',
+          }}
+        >
+          暂无可用流程
+        </div>
+      ) : workflows.map(w => {
         const active = w.id === current;
         return (
           <button
@@ -800,7 +808,7 @@ function WorkflowMenu({
                   whiteSpace: 'nowrap',
                 }}
               >
-                {w.id} · {w.stages.join(' → ')}
+                {w.id} · {workflowStageLabels(w.graph).join(' → ')}
               </div>
             </div>
             {w.builtIn && <span style={{ fontSize: 10, color: 'var(--subtle)' }}>内置</span>}

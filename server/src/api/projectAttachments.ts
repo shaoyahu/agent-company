@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 export interface ProjectAttachmentPayload {
@@ -54,6 +55,38 @@ function decodeAttachmentContent(attachment: ProjectAttachmentPayload): Buffer {
   return content;
 }
 
+async function ensureDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true });
+  const stats = await lstat(path);
+  if (stats.isSymbolicLink()) {
+    throw new Error('附件目录不能是符号链接');
+  }
+  if (!stats.isDirectory()) {
+    throw new Error('附件目录必须是目录');
+  }
+}
+
+async function writeAttachment(path: string, content: Buffer): Promise<void> {
+  let handle;
+  try {
+    handle = await open(
+      path,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new Error('附件文件不能是符号链接');
+    }
+    throw error;
+  }
+  try {
+    await handle.writeFile(content);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function saveProjectAttachments(projectDir: string, value: unknown): Promise<string[]> {
   const attachments = assertAttachmentArray(value);
   if (attachments.length === 0) return [];
@@ -69,12 +102,14 @@ export async function saveProjectAttachments(projectDir: string, value: unknown)
     };
   });
 
-  const attachmentsDir = join(projectDir, '.agent-company', 'attachments');
-  await mkdir(attachmentsDir, { recursive: true });
+  const agentCompanyDir = join(projectDir, '.agent-company');
+  await ensureDirectory(agentCompanyDir);
+  const attachmentsDir = join(agentCompanyDir, 'attachments');
+  await ensureDirectory(attachmentsDir);
 
   const inputFiles: string[] = [];
   for (const item of prepared) {
-    await writeFile(join(attachmentsDir, item.name), item.content);
+    await writeAttachment(join(attachmentsDir, item.name), item.content);
     inputFiles.push(`.agent-company/attachments/${item.name}`);
   }
   return inputFiles;

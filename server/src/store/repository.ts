@@ -1,4 +1,8 @@
 import type Database from 'better-sqlite3';
+import {
+  DomainNotFoundError,
+  DomainSecurityError,
+} from '../domainErrors.js';
 import { getDB } from './db.js';
 import type {
   Project,
@@ -8,6 +12,32 @@ import type {
   ProjectStatus,
   TaskStatus,
 } from '../types/company.js';
+import { parseArtifactType } from '../execution/model.js';
+
+function parseJson(value: unknown, label: string): unknown {
+  if (typeof value !== 'string') throw new Error(`${label} 数据损坏：必须是 JSON 字符串`);
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error(`${label} JSON 解析失败`);
+  }
+}
+
+function parseObject(value: unknown, label: string): Record<string, unknown> {
+  const parsed = parseJson(value, label);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${label} 必须是对象`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseStringArray(value: unknown, label: string): string[] {
+  const parsed = parseJson(value, label);
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    throw new Error(`${label} 必须是字符串数组`);
+  }
+  return parsed;
+}
 
 /**
  * Project repository
@@ -76,7 +106,7 @@ export class ProjectRepo {
       boss: row.boss,
       status: row.status,
       phase: row.phase,
-      metadata: JSON.parse(row.metadata || '{}'),
+      metadata: parseObject(row.metadata || '{}', '项目 metadata'),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -193,6 +223,27 @@ export class TaskRepo {
     }
   }
 
+  claim(
+    id: string,
+    expectedStatus: 'pending',
+    expectedAttempts: number,
+  ): boolean {
+    if (expectedStatus !== 'pending') {
+      throw new Error('任务只有 pending 状态可被领取');
+    }
+    if (!Number.isSafeInteger(expectedAttempts) || expectedAttempts < 0) {
+      throw new Error('任务 expected attempts 必须是非负安全整数');
+    }
+    return this.db.prepare(
+      `UPDATE tasks
+       SET status = 'running',
+           started_at = COALESCE(started_at, ?)
+       WHERE id = ?
+         AND status = ?
+         AND attempts = ?`,
+    ).run(Date.now(), id, expectedStatus, expectedAttempts).changes === 1;
+  }
+
   recordResult(
     id: string,
     result: {
@@ -203,8 +254,10 @@ export class TaskRepo {
       durationMs: number;
       error?: string;
     },
-  ): void {
-    this.db
+    expectedAttempts?: number,
+  ): boolean {
+    const failed = result.error ? 1 : 0;
+    return this.db
       .prepare(
         `UPDATE tasks SET
           output_files = ?,
@@ -213,8 +266,13 @@ export class TaskRepo {
           output_tokens = ?,
           duration_ms = ?,
           error = ?,
+          attempts = attempts + CASE
+            WHEN ? = 1 AND status = 'running' THEN 1
+            ELSE 0
+          END,
           status = ?
-         WHERE id = ?`,
+         WHERE id = ?
+           AND (? IS NULL OR (status = 'running' AND attempts = ?))`,
       )
       .run(
         JSON.stringify(result.outputFiles ?? []),
@@ -223,13 +281,23 @@ export class TaskRepo {
         result.outputTokens,
         result.durationMs,
         result.error ?? null,
+        failed,
         result.error ? 'failed' : 'done',
         id,
-      );
+        expectedAttempts ?? null,
+        expectedAttempts ?? null,
+      ).changes === 1;
   }
 
-  incrementAttempts(id: string): void {
-    this.db.prepare(`UPDATE tasks SET attempts = attempts + 1 WHERE id = ?`).run(id);
+  incrementAttempts(id: string, expectedAttempts: number): boolean {
+    if (!Number.isSafeInteger(expectedAttempts) || expectedAttempts < 0) {
+      throw new Error('任务 expected attempts 必须是非负安全整数');
+    }
+    return this.db.prepare(
+      `UPDATE tasks
+       SET attempts = attempts + 1
+       WHERE id = ? AND attempts = ?`,
+    ).run(id, expectedAttempts).changes === 1;
   }
 
   private fromRow(row: any): Task {
@@ -247,10 +315,10 @@ export class TaskRepo {
       title: row.title,
       prompt: row.prompt,
       status: row.status,
-      inputFiles: JSON.parse(row.input_files || '[]'),
-      outputFiles: JSON.parse(row.output_files || '[]'),
+      inputFiles: parseStringArray(row.input_files || '[]', '任务 inputFiles'),
+      outputFiles: parseStringArray(row.output_files || '[]', '任务 outputFiles'),
       outputSummary: row.output_summary ?? undefined,
-      dependsOn: JSON.parse(row.depends_on || '[]'),
+      dependsOn: parseStringArray(row.depends_on || '[]', '任务 dependsOn'),
       attempts: row.attempts,
       maxAttempts: row.max_attempts,
       cost: {
@@ -278,19 +346,40 @@ export class DeliverableRepo {
 
   create(d: Omit<Deliverable, 'createdAt'>): Deliverable {
     const now = Date.now();
-    const del: Deliverable = { ...d, createdAt: now };
+    const del: Deliverable = {
+      ...d,
+      type: parseArtifactType(d.type),
+      createdAt: now,
+    };
+    if (del.executionRunId !== undefined) {
+      const run = this.db.prepare(
+        `SELECT project_id FROM execution_runs WHERE id = ?`,
+      ).get(del.executionRunId) as { project_id: string } | undefined;
+      if (!run) {
+        throw new DomainNotFoundError('执行运行不存在');
+      }
+      if (run.project_id !== del.projectId) {
+        throw new DomainSecurityError('执行运行与交付物必须属于同一项目');
+      }
+    }
     this.db
       .prepare(
-        `INSERT INTO deliverables (id, project_id, task_id, type, path, mime_type, metadata, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO deliverables (
+          id, project_id, task_id, execution_run_id, workflow_node_output_id,
+          type, path, mime_type, size_bytes, sha256, metadata, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         del.id,
         del.projectId,
         del.taskId ?? null,
+        del.executionRunId ?? null,
+        del.workflowNodeOutputId ?? null,
         del.type,
         del.path,
         del.mimeType ?? null,
+        del.sizeBytes ?? null,
+        del.sha256 ?? null,
         JSON.stringify(del.metadata),
         del.createdAt,
       );
@@ -301,16 +390,49 @@ export class DeliverableRepo {
     const rows = this.db
       .prepare(`SELECT * FROM deliverables WHERE project_id = ? ORDER BY created_at ASC`)
       .all(projectId) as any[];
-    return rows.map((r) => ({
-      id: r.id,
-      projectId: r.project_id,
-      taskId: r.task_id ?? undefined,
-      type: r.type,
-      path: r.path,
-      mimeType: r.mime_type ?? undefined,
-      metadata: JSON.parse(r.metadata || '{}'),
-      createdAt: r.created_at,
-    }));
+    return rows.map((row) => this.fromRow(row));
+  }
+
+  listByExecutionRun(executionRunId: string): Deliverable[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM deliverables
+         WHERE execution_run_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(executionRunId) as any[];
+    return rows.map((row) => this.fromRow(row));
+  }
+
+  listByExecutionRunAndProject(
+    projectId: string,
+    executionRunId: string,
+  ): Deliverable[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM deliverables
+         WHERE project_id = ? AND execution_run_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(projectId, executionRunId) as any[];
+    return rows.map((row) => this.fromRow(row));
+  }
+
+  private fromRow(row: any): Deliverable {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      taskId: row.task_id ?? undefined,
+      executionRunId: row.execution_run_id ?? undefined,
+      workflowNodeOutputId: row.workflow_node_output_id ?? undefined,
+      type: parseArtifactType(row.type),
+      path: row.path,
+      mimeType: row.mime_type ?? undefined,
+      sizeBytes: row.size_bytes ?? undefined,
+      sha256: row.sha256 ?? undefined,
+      metadata: parseObject(row.metadata || '{}', '交付物 metadata'),
+      createdAt: row.created_at,
+    };
   }
 }
 
@@ -367,8 +489,8 @@ export class MessageRepo {
       content: r.content,
       type: r.type,
       toolName: r.tool_name ?? undefined,
-      toolInput: r.tool_input ? JSON.parse(r.tool_input) : undefined,
-      mentions: JSON.parse(r.mentions || '[]'),
+      toolInput: r.tool_input ? parseObject(r.tool_input, '消息 toolInput') : undefined,
+      mentions: parseStringArray(r.mentions || '[]', '消息 mentions'),
       createdAt: r.created_at,
     }));
   }
@@ -390,8 +512,8 @@ export class MessageRepo {
       content: r.content,
       type: r.type,
       toolName: r.tool_name ?? undefined,
-      toolInput: r.tool_input ? JSON.parse(r.tool_input) : undefined,
-      mentions: JSON.parse(r.mentions || '[]'),
+      toolInput: r.tool_input ? parseObject(r.tool_input, '消息 toolInput') : undefined,
+      mentions: parseStringArray(r.mentions || '[]', '消息 mentions'),
       createdAt: r.created_at,
     }));
   }

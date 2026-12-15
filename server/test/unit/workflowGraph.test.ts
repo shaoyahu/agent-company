@@ -6,6 +6,7 @@ import {
   normalizeWorkflowGraph,
   validateWorkflowGraph,
 } from '../../src/workflows/graph.js';
+import { DEFAULT_WORKFLOW } from '../../src/orchestrator/templates.js';
 
 function graph(): WorkflowGraph {
   return {
@@ -54,17 +55,144 @@ function graph(): WorkflowGraph {
 }
 
 describe('Agent 流程图校验', () => {
+  test('内置标准流程提供完整节点上下文和三次 QA 返工循环', () => {
+    const graph = DEFAULT_WORKFLOW.graph;
+    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+    assert.deepEqual(
+      graph.nodes.map(node => node.id),
+      ['start', 'prd', 'design', 'loop-start', 'development', 'qa', 'loop-end', 'delivery', 'end'],
+    );
+    assert.deepEqual(
+      graph.edges.map(edge => [edge.source, edge.target, edge.type]),
+      [
+        ['start', 'prd', 'default'],
+        ['prd', 'design', 'default'],
+        ['design', 'loop-start', 'default'],
+        ['loop-start', 'development', 'default'],
+        ['development', 'qa', 'default'],
+        ['qa', 'loop-end', 'default'],
+        ['loop-end', 'loop-start', 'loop_back'],
+        ['loop-end', 'delivery', 'default'],
+        ['delivery', 'end', 'default'],
+      ],
+    );
+    const prd = nodes.get('prd');
+    const design = nodes.get('design');
+    const development = nodes.get('development');
+    const qa = nodes.get('qa');
+    const loopStart = nodes.get('loop-start');
+    const loopEnd = nodes.get('loop-end');
+    const delivery = nodes.get('delivery');
+    assert.equal(prd?.type, 'stage');
+    assert.equal(design?.type, 'stage');
+    assert.equal(development?.type, 'stage');
+    assert.equal(qa?.type, 'stage');
+    assert.equal(loopStart?.type, 'loop_start');
+    assert.equal(loopEnd?.type, 'loop_end');
+    assert.equal(delivery?.type, 'stage');
+    if (
+      prd?.type !== 'stage'
+      || design?.type !== 'stage'
+      || development?.type !== 'stage'
+      || qa?.type !== 'stage'
+      || loopStart?.type !== 'loop_start'
+      || loopEnd?.type !== 'loop_end'
+      || delivery?.type !== 'stage'
+    ) throw new Error('内置流程节点结构不完整');
+    assert.deepEqual(prd.inputNodeIds, ['start']);
+    assert.deepEqual(design.inputNodeIds, ['prd']);
+    assert.deepEqual(development.inputNodeIds, ['prd', 'design', 'loop-end']);
+    assert.deepEqual(qa.inputNodeIds, ['development']);
+    assert.deepEqual(loopEnd.inputNodeIds, ['development', 'qa']);
+    assert.deepEqual(loopEnd.exitCondition.inputNodeIds, ['development', 'qa']);
+    assert.deepEqual(delivery.inputNodeIds, ['prd', 'design', 'development', 'qa']);
+    assert.equal(loopStart.maxIterations, 3);
+    assert.equal(prd.agentId, '');
+    assert.equal(loopEnd.exitCondition.agentId, '');
+    assert.match(loopEnd.exitCondition.prompt, /\[\[循环: 继续\]\]/);
+    assert.match(loopEnd.exitCondition.prompt, /\[\[循环: 结束\]\]/);
+  });
+
   test('合法 Agent 阶段和条件出口通过', () => {
     assert.doesNotThrow(() => validateWorkflowGraph(graph()));
   });
 
-  test('阶段 Agent 必填，接收信息必须是上游节点', () => {
-    const invalidAgent = graph();
-    const stage = invalidAgent.nodes[1];
+  test('阶段验证命令按参数数组归一化并拒绝畸形配置', () => {
+    const source = graph() as unknown as {
+      nodes: Array<Record<string, unknown>>;
+      edges: Array<Record<string, unknown>>;
+      version: 1;
+    };
+    source.nodes[1]!.verificationCommands = [{
+      command: '/usr/bin/npm',
+      args: ['test'],
+      timeoutMs: 60_000,
+    }];
+    const normalized = normalizeWorkflowGraph(source);
+    const stage = normalized.nodes.find(node => node.id === 'stage');
+    assert.equal(stage?.type, 'stage');
+    if (stage?.type !== 'stage') throw new Error('阶段不存在');
+    assert.deepEqual(stage.verificationCommands, [{
+      command: '/usr/bin/npm',
+      args: ['test'],
+      timeoutMs: 60_000,
+    }]);
+    assert.doesNotThrow(() => validateWorkflowGraph(normalized));
+
+    for (const verificationCommands of [
+      'npm test',
+      [{ command: 'npm test', args: [], timeoutMs: 60_000 }],
+      [{ command: '/usr/bin/npm', args: 'test', timeoutMs: 60_000 }],
+      [{ command: '/usr/bin/npm', args: ['test'], timeoutMs: 0 }],
+    ]) {
+      const invalid = graph() as unknown as {
+        nodes: Array<Record<string, unknown>>;
+      };
+      invalid.nodes[1]!.verificationCommands = verificationCommands;
+      assert.throws(
+        () => validateWorkflowGraph(invalid as unknown as WorkflowGraph),
+        /验证命令/,
+      );
+    }
+  });
+
+  test('新图写入拒绝旧审批节点和审批出口', () => {
+    const legacyNode = graph() as unknown as {
+      nodes: Array<Record<string, unknown>>;
+      edges: Array<Record<string, unknown>>;
+    };
+    legacyNode.nodes[2]!.type = 'scheduler_approval';
+    legacyNode.edges[2]!.type = 'approved';
+
+    assert.throws(
+      () => validateWorkflowGraph(legacyNode as unknown as WorkflowGraph),
+      /不支持的流程图节点类型|不支持的流程图边类型/,
+    );
+  });
+
+  test('新图写入拒绝非对象节点和边，且不泄露底层 TypeError', () => {
+    const invalidNode = {
+      version: 1,
+      nodes: [null],
+      edges: [],
+    } as unknown as WorkflowGraph;
+    const invalidEdge = {
+      version: 1,
+      nodes: [{ id: 'start', type: 'start' }, { id: 'end', type: 'end' }],
+      edges: [null],
+    } as unknown as WorkflowGraph;
+
+    assert.throws(() => validateWorkflowGraph(invalidNode), /节点格式无效/);
+    assert.throws(() => validateWorkflowGraph(invalidEdge), /边格式无效/);
+  });
+
+  test('阶段允许空 Agent 以便运行时采用默认 Agent，接收信息仍必须是上游节点', () => {
+    const defaultAgent = graph();
+    const stage = defaultAgent.nodes[1];
     assert.equal(stage?.type, 'stage');
     if (stage?.type !== 'stage') throw new Error('测试阶段缺失');
     stage.agentId = '';
-    assert.throws(() => validateWorkflowGraph(invalidAgent), /必须选择 Agent/);
+    assert.doesNotThrow(() => validateWorkflowGraph(defaultAgent));
 
     const invalidInput = graph();
     const inputStage = invalidInput.nodes[1];
@@ -74,15 +202,14 @@ describe('Agent 流程图校验', () => {
     assert.throws(() => validateWorkflowGraph(invalidInput), /不是图上游节点/);
   });
 
-  test('条件出口要求 Agent、提示词且引用为接收信息子集', () => {
+  test('条件出口允许空 Agent，提示词且引用仍必须为接收信息子集', () => {
     const invalid = graph();
     const edge = invalid.edges[2];
     assert.equal(edge?.type, 'condition');
     if (edge?.type !== 'condition') throw new Error('测试条件出口缺失');
     edge.condition.agentId = '';
-    assert.throws(() => validateWorkflowGraph(invalid), /agentId 不能为空/);
+    assert.doesNotThrow(() => validateWorkflowGraph(invalid));
 
-    edge.condition.agentId = 'reviewer';
     edge.condition.inputNodeIds = ['start'];
     assert.throws(() => validateWorkflowGraph(invalid), /引用了未接收的信息/);
   });
@@ -138,6 +265,73 @@ describe('Agent 流程图校验', () => {
     }
   });
 
+  test('循环体仅允许接收同一循环判断节点的上一轮结论', () => {
+    const valid = {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'pre-stage',
+          type: 'stage',
+          stage: 'prepare',
+          name: '循环前阶段',
+          description: '',
+          agentId: 'reviewer',
+          inputNodeIds: ['start'],
+          prompt: '',
+        },
+        { id: 'loop-start', type: 'loop_start', loopId: 'review', maxIterations: 3 },
+        {
+          id: 'loop-stage',
+          type: 'stage',
+          stage: 'review',
+          name: '评审',
+          description: '',
+          agentId: 'reviewer',
+          inputNodeIds: ['loop-end'],
+          prompt: '',
+        },
+        {
+          id: 'loop-end',
+          type: 'loop_end',
+          loopId: 'review',
+          startNodeId: 'loop-start',
+          name: '循环判断',
+          description: '',
+          inputNodeIds: ['loop-stage'],
+          exitCondition: { type: 'llm_judgment', agentId: 'reviewer', prompt: '是否结束', inputNodeIds: ['loop-stage'] },
+        },
+        {
+          id: 'outside',
+          type: 'stage',
+          stage: 'outside',
+          name: '循环外阶段',
+          description: '',
+          agentId: 'reviewer',
+          inputNodeIds: [],
+          prompt: '',
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-pre', source: 'start', target: 'pre-stage', type: 'default' },
+        { id: 'pre-loop', source: 'pre-stage', target: 'loop-start', type: 'default' },
+        { id: 'loop-stage', source: 'loop-start', target: 'loop-stage', type: 'default' },
+        { id: 'stage-end', source: 'loop-stage', target: 'loop-end', type: 'default' },
+        { id: 'back', source: 'loop-end', target: 'loop-start', type: 'loop_back' },
+        { id: 'exit', source: 'loop-end', target: 'outside', type: 'default' },
+        { id: 'outside-end', source: 'outside', target: 'end', type: 'default' },
+      ],
+    } as WorkflowGraph;
+
+    assert.doesNotThrow(() => validateWorkflowGraph(valid));
+    const beforeLoop = valid.nodes.find((node) => node.id === 'pre-stage');
+    assert.equal(beforeLoop?.type, 'stage');
+    if (beforeLoop?.type !== 'stage') throw new Error('循环前阶段缺失');
+    beforeLoop.inputNodeIds = ['loop-end'];
+    assert.throws(() => validateWorkflowGraph(valid), /不是图上游节点/);
+  });
+
   test('上游查找与 hostile 节点 ID 安全', () => {
     assert.deepEqual(getReachableUpstreamNodeIds(graph(), 'condition'), ['start', 'stage']);
     for (const id of [undefined, null, '', '   ', '__proto__', 'constructor']) {
@@ -171,7 +365,7 @@ describe('旧图规范化', () => {
     assert.equal(stage.agentId, '');
     assert.equal(stage.prompt, '产出需求文档');
     assert.deepEqual(stage.inputNodeIds, []);
-    assert.throws(() => validateWorkflowGraph(normalized), /必须选择 Agent/);
+    assert.doesNotThrow(() => validateWorkflowGraph(normalized));
   });
 
   test('旧审批迁移为条件节点、条件出口和默认出口', () => {
@@ -195,6 +389,6 @@ describe('旧图规范化', () => {
     assert.equal(output?.type, 'condition');
     const fallback = normalized.edges.find(edge => edge.id === 'rejected');
     assert.equal(fallback?.type, 'default');
-    assert.throws(() => validateWorkflowGraph(normalized), /agentId 不能为空/);
+    assert.throws(() => validateWorkflowGraph(normalized), /prompt 不能为空/);
   });
 });

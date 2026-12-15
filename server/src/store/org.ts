@@ -2,6 +2,21 @@ import type Database from 'better-sqlite3';
 import { getDB } from './db.js';
 import type { DepartmentConfig, AgentConfig } from '../types/company.js';
 
+function parseOptionalStringArray(value: unknown, label: string): string[] | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value !== 'string') throw new Error(`${label} 数据损坏：必须是 JSON 字符串`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(`${label} JSON 解析失败`);
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    throw new Error(`${label} 必须是字符串数组`);
+  }
+  return parsed;
+}
+
 // ─── Departments ────────────────────────────────────────
 export class DepartmentRepo {
   private db: Database.Database;
@@ -19,7 +34,7 @@ export class DepartmentRepo {
       name: r.name,
       description: r.description ?? undefined,
       head: r.head ?? '',
-      teams: r.teams ? JSON.parse(r.teams) : undefined,
+      teams: parseOptionalStringArray(r.teams, '部门 teams'),
       parentId: r.parent_id ?? undefined,
     }));
   }
@@ -32,7 +47,7 @@ export class DepartmentRepo {
       name: row.name,
       description: row.description ?? undefined,
       head: row.head ?? '',
-      teams: row.teams ? JSON.parse(row.teams) : undefined,
+      teams: parseOptionalStringArray(row.teams, '部门 teams'),
       parentId: row.parent_id ?? undefined,
     };
   }
@@ -203,8 +218,8 @@ export class AgentRepo {
     role: row.role,
     llm: row.llm,
     systemPrompt: row.system_prompt,
-    tools: JSON.parse(row.tools || '[]'),
-    skills: row.skills ? JSON.parse(row.skills) : undefined,
+    tools: parseOptionalStringArray(row.tools ?? '[]', 'Agent tools') ?? [],
+    skills: parseOptionalStringArray(row.skills, 'Agent skills'),
     description: row.description ?? undefined,
     avatar: row.avatar ?? undefined,
     enabled: row.enabled !== 0,

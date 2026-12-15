@@ -3,6 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { CustomToolRepo, type CustomToolType } from '../../src/store/customTools.js';
 import { freshDB, cleanupDB, truncateAll } from '../helpers/db.js';
+import { getDB } from '../../src/store/db.js';
 import { testCustomTool } from '../../src/agent/customTools.js';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,6 +37,22 @@ test('CustomToolRepo.upsert 插入 + getByName', () => {
   assert.deepEqual(got.config, { url: 'https://example.com', method: 'POST' });
   const byName = repo.getByName('my-tool');
   assert.equal(byName?.id, 'my-tool');
+});
+
+test('CustomToolRepo 拒绝损坏或非对象的 config JSON', () => {
+  truncateAll();
+  const repo = new CustomToolRepo();
+  repo.upsert({
+    id: 'invalid-config',
+    name: 'invalid-config',
+    type: 'http',
+    description: '',
+    config: { url: 'https://example.com' },
+    enabled: true,
+  });
+
+  getDB().prepare(`UPDATE custom_tools SET config = ? WHERE id = ?`).run('[1]', 'invalid-config');
+  assert.throws(() => repo.get('invalid-config'), /自定义工具 config 必须是对象/);
 });
 
 test('CustomToolRepo.upsert 同 name 但不同 id(创建)不报错(同名检查在 server endpoint 不在 repo)', () => {

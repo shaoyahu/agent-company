@@ -10,7 +10,14 @@ import { getDB, closeDB } from '../../src/store/db.js';
 import { CustomToolRepo, type CliToolConfig } from '../../src/store/customTools.js';
 import { runCliAgent } from '../../src/agent/cliExecutor.js';
 import { freshDB, cleanupDB } from '../helpers/db.js';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentConfig, Task } from '../../src/types/company.js';
@@ -158,7 +165,7 @@ test('runCliAgent:spawn ENOENT 时输出 Electron 诊断信息', async () => {
     assert.match(r.output, /CLI 诊断:/);
     assert.match(r.output, /commandExists: true/);
     assert.match(r.output, /commandExecutable: true/);
-    assert.match(r.output, /cwd: <无 cwd>/);
+    assert.match(r.output, new RegExp(`cwd: ${process.cwd()}`));
     assert.match(r.output, /effectiveCwd: /);
     assert.match(r.output, /PATH: /);
     assert.match(r.output, /platform: darwin/);
@@ -276,10 +283,30 @@ test('trae-cli 未声明权限时默认使用 workspace-write', async () => {
   ]);
 });
 
-test('{{cwd}} 替换项目目录', async () => {
-  makeCliTool({ argsTemplate: '--cwd={{cwd}} {{prompt}}' });
+test('runCliAgent 兼容包装继续拒绝 sandbox bypass 参数', async () => {
+  makeCliTool({
+    name: 'trae-cli',
+    argsTemplate: 'exec --dangerously-bypass-approvals-and-sandbox',
+  });
+  const r = await runCliAgent({
+    agent: makeAgent({ cliTool: 'trae-cli' }),
+    task: makeTask(),
+    projectDir: '/tmp',
+  });
+  assert.equal(r.success, false);
+  assert.match(r.output, /拒绝.*sandbox|权限绕过/);
+});
+
+test('{{cwd}} 精确模板执行成功且进程 cwd 为受管目录', async () => {
+  makeCliTool({
+    command: '/bin/sh',
+    argsTemplate: '-c "printf \\"$PWD\\"" --cwd={{cwd}}',
+  });
   const r = await runCliAgent({ agent, task: makeTask(), projectDir: '/tmp' });
-  assert.ok(r.output.includes('--cwd=/tmp'), `应包含 --cwd=/tmp,实际: ${r.output}`);
+  const expectedCwd = realpathSync('/tmp');
+  assert.equal(r.success, true, r.output);
+  assert.equal(r.output, expectedCwd);
+  assert.ok(r.args.includes(`--cwd=${expectedCwd}`));
 });
 
 test('{{name}} 优先 agent.name,缺失时用 agent.id', async () => {
@@ -386,6 +413,43 @@ test('输出超 50000 字符截断', async () => {
   assert.ok(r.output.length <= 50000, `应截断到 50000,实际 ${r.output.length}`);
 });
 
+test('runCliAgent 拒绝非法任务执行超时', async () => {
+  for (const timeoutMs of [-1, 0, 1.5, 600_001]) {
+    makeCliTool({ timeoutMs, name: `bad-timeout-${String(timeoutMs)}` });
+    const result = await runCliAgent({
+      agent: { ...agent, cliTool: `bad-timeout-${String(timeoutMs)}` },
+      task: makeTask(),
+      projectDir: '/tmp',
+    });
+    assert.equal(result.success, false);
+    assert.match(result.output, /timeoutMs 必须是 1 到 600000 之间的整数/);
+  }
+});
+
+test('CLI 仅接收最小宿主环境和显式配置变量', async () => {
+  const secretKey = 'PI_LLM_API_KEY_TEST_ISOLATION';
+  const original = process.env[secretKey];
+  process.env[secretKey] = 'host-secret';
+  try {
+    makeCliTool({
+      command: '/bin/sh',
+      argsTemplate: '-c "printf \'%s|%s|%s\' \\"$PATH\\" \\"$'
+        + secretKey
+        + '\\" \\"$EXPLICIT_CLI_VALUE\\""',
+      env: { EXPLICIT_CLI_VALUE: 'configured-value' },
+    });
+    const result = await runCliAgent({ agent, task: makeTask(), projectDir: '/tmp' });
+    assert.equal(result.success, true);
+    const [pathValue, inheritedSecret, configuredValue] = result.output.split('|');
+    assert.ok(pathValue, 'CLI 仍需获得 PATH');
+    assert.equal(inheritedSecret, '', 'CLI 不得继承 Provider API key');
+    assert.equal(configuredValue, 'configured-value', 'CLI 应获得显式配置变量');
+  } finally {
+    if (original === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = original;
+  }
+});
+
 // =================== quoting 语法(球球 review 2026-08-16 traecli 报"unexpected argument") ===================
 
 test('{prompt:q} quoting — prompt 含空格时,args 应是 1 个 token(防 clap 拒绝)', async () => {
@@ -411,6 +475,20 @@ test('{prompt:q} quoting — prompt 含空格时,args 应是 1 个 token(防 cla
   assert.equal(r.args[2], '你好 你能帮我做什么', `第 3 个 token 应是 prompt 整体: ${r.args[2]}`);
 });
 
+test('{{prompt:q}} quoting — 双花括号同样把 prompt 作为单个参数', async () => {
+  makeCliTool({
+    command: '/bin/echo',
+    argsTemplate: 'args-debug --prompt {{prompt:q}}',
+  });
+  const r = await runCliAgent({
+    agent,
+    task: makeTask({ prompt: '你好 你能帮我做什么' }),
+    projectDir: '/tmp',
+  });
+  assert.equal(r.success, true);
+  assert.deepEqual(r.args, ['args-debug', '--prompt', '你好 你能帮我做什么']);
+});
+
 test("{prompt:q} quoting — prompt 含单引号应 escape 成 shell 风格 ('\\'')", async () => {
   makeCliTool({
     command: '/bin/echo',
@@ -428,10 +506,7 @@ test("{prompt:q} quoting — prompt 含单引号应 escape 成 shell 风格 ('\\
   assert.equal(lines[0], "it's a test");
 });
 
-test('{prompt} 不带 q — 仍保持原行为(空格拆 token)', async () => {
-  // 验证行为不变 — 不带 :q 时,空格拆 token
-  // /bin/echo 把多 argv 用空格拼成 1 行,所以从 r.args 数组看是 3 个 token,
-  // r.output 拼成 1 行 'no-quote hello world\n'。
+test('{prompt} 不带 q 仍作为单一 prompt 参数传递', async () => {
   makeCliTool({
     command: '/bin/echo',
     argsTemplate: 'no-quote {prompt}',
@@ -442,11 +517,26 @@ test('{prompt} 不带 q — 仍保持原行为(空格拆 token)', async () => {
     projectDir: '/tmp',
   });
   assert.equal(r.success, true);
-  // 关键:args 数组是 3 个 token(没 quoting 行为)
-  assert.equal(r.args.length, 3, `应 3 个 token,实际 ${r.args.length}: ${JSON.stringify(r.args)}`);
-  assert.deepEqual(r.args, ['no-quote', 'hello', 'world']);
-  // echo 拼成 1 行
+  assert.deepEqual(r.args, ['no-quote', 'hello world']);
   assert.equal(r.output, 'no-quote hello world\n', `echo 应拼成 1 行: ${JSON.stringify(r.output)}`);
+});
+
+test('兼容包装把 prompt 中的危险参数文本作为单一参数传递', async () => {
+  makeCliTool({
+    command: '/bin/echo',
+    argsTemplate: '{{prompt}}',
+  });
+  const prompt = '-y --cwd /tmp';
+
+  const result = await runCliAgent({
+    agent,
+    task: makeTask({ prompt }),
+    projectDir: '/tmp',
+  });
+
+  assert.equal(result.success, true, result.output);
+  assert.deepEqual(result.args, [prompt]);
+  assert.equal(result.output, `${prompt}\n`);
 });
 
 test('{prompt:quote} 跟 :q 等价', async () => {

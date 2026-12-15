@@ -127,13 +127,22 @@ function ToastItem({ toast, onClose }: ToastItemProps) {
   const [hovered, setHovered] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 退出动效:先 0 → 1(进入),hover 时暂停计时,关闭时切到 leaving → 退出
   const triggerClose = useCallback(() => {
+    if (leaving) return;
     setLeaving(true);
     // 等 180ms 退出动效跑完再真正 remove
-    setTimeout(onClose, 180);
-  }, [onClose]);
+    exitTimerRef.current = setTimeout(() => {
+      exitTimerRef.current = null;
+      onClose();
+    }, 180);
+  }, [leaving, onClose]);
+
+  useEffect(() => () => {
+    if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (hovered || leaving) {

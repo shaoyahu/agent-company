@@ -1,6 +1,20 @@
 import type Database from 'better-sqlite3';
 import { getDB } from './db.js';
 
+function parseConfig(value: unknown): CustomToolConfig {
+  if (typeof value !== 'string') throw new Error('自定义工具 config 数据损坏：必须是 JSON 字符串');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error('自定义工具 config JSON 解析失败');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('自定义工具 config 必须是对象');
+  }
+  return parsed as CustomToolConfig;
+}
+
 export type CustomToolType = 'http' | 'shell' | 'prompt' | 'cli';
 
 export interface HttpToolConfig {
@@ -157,7 +171,7 @@ export class CustomToolRepo {
     name: row.name,
     type: row.type as CustomToolType,
     description: row.description ?? '',
-    config: JSON.parse(row.config || '{}'),
+    config: parseConfig(row.config || '{}'),
     enabled: row.enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

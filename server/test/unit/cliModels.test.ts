@@ -97,6 +97,28 @@ test('真实命令输出模型并命中缓存', async () => {
   assert.equal(second.cached, true);
 });
 
+test('模型探测不继承 Provider API key，但保留显式配置变量', async () => {
+  const secretKey = 'PI_LLM_API_KEY_MODEL_ISOLATION';
+  const original = process.env[secretKey];
+  process.env[secretKey] = 'host-secret';
+  try {
+    const result = await discoverCliModels(tool({
+      command: '/bin/sh',
+      argsTemplate: '',
+      modelsCommand: '-c "echo \\"$'
+        + secretKey
+        + '\\"; echo \\"$EXPLICIT_MODEL_VALUE\\""',
+      modelsParser: { type: 'lines' },
+      env: { EXPLICIT_MODEL_VALUE: 'configured-model' },
+    }));
+    assert.equal(result.available, true);
+    assert.deepEqual(result.models, ['configured-model']);
+  } finally {
+    if (original === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = original;
+  }
+});
+
 test('非零退出透出真实错误', async () => {
   const result = await discoverCliModels(tool({
     command: '/bin/sh',

@@ -2,7 +2,17 @@ import { realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, relative } from 'node:path';
 
-function isWithin(candidate: string, root: string): boolean {
+export function isPathWithin(candidate: unknown, root: unknown): boolean {
+  if (
+    typeof candidate !== 'string'
+    || typeof root !== 'string'
+    || !candidate.trim()
+    || !root.trim()
+    || !isAbsolute(candidate)
+    || !isAbsolute(root)
+  ) {
+    return false;
+  }
   const child = relative(root, candidate);
   return child === '' || (
     child !== '..'
@@ -37,7 +47,7 @@ export function validateProjectDir(
   const allowedRoots = [homedir(), tmpdir()].map((root) => (
     realpathSync(root)
   ));
-  if (!allowedRoots.some((root) => isWithin(directory, root))) {
+  if (!allowedRoots.some((root) => isPathWithin(directory, root))) {
     return {
       error: `项目目录必须在 home 或 system tmp 下,拒绝: ${directory}`,
     };

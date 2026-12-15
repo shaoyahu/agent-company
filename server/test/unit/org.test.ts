@@ -2,6 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { DepartmentRepo, AgentRepo } from '../../src/store/org.js';
+import { getDB } from '../../src/store/db.js';
 import { freshDB, cleanupDB, truncateAll } from '../helpers/db.js';
 
 let dir: string, path: string;
@@ -24,6 +25,17 @@ test('DepartmentRepo.upsert + get', () => {
   assert.equal(got.id, 'd1');
   assert.equal(got.name, '技术部');
   assert.deepEqual(got.teams, ['frontend']);
+});
+
+test('DepartmentRepo 拒绝损坏的 teams JSON 并透出中文错误', () => {
+  truncateAll();
+  new DepartmentRepo().upsert({ id: 'd1', name: '技术部', head: '', teams: ['frontend'] });
+  getDB().prepare(`UPDATE departments SET teams = ? WHERE id = ?`).run('{', 'd1');
+
+  assert.throws(
+    () => new DepartmentRepo().get('d1'),
+    /部门 teams JSON 解析失败/,
+  );
 });
 
 test('DepartmentRepo.upsert 嵌套 parentId', () => {

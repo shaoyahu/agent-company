@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Archive, BookOpen, Brain, GitBranch, Palette, Wrench } from 'lucide-react';
 import { PageHeader } from './ui/PageHeader';
 import { useViewport } from './ui/useViewport';
@@ -79,9 +79,18 @@ function writeLastTab(tab: Tab): void {
   }
 }
 
-export function SettingsView() {
+export function SettingsView({
+  onWorkflowActiveChange,
+}: {
+  onWorkflowActiveChange: (active: boolean) => void;
+}) {
   const [tab, setTabState] = useState<Tab>(readLastTab);
   const viewport = useViewport();
+
+  useEffect(() => {
+    onWorkflowActiveChange(tab === 'workflows');
+    return () => onWorkflowActiveChange(false);
+  }, [onWorkflowActiveChange, tab]);
 
   const setTab = (next: Tab) => {
     setTabState(next);

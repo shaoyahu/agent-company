@@ -153,7 +153,6 @@ function makeRuntime(overrides: Partial<WorkflowRuntimeState> = {}): WorkflowRun
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
     ...overrides,
   };
 }
@@ -169,7 +168,6 @@ test('createWorkflowRuntime 从唯一 start 初始化独立状态', () => {
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
   });
   assert.deepEqual(second, first);
   assert.notStrictEqual(first, second);

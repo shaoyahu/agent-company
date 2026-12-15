@@ -30,6 +30,14 @@ test('统一 Select 滚动菜单自身时保持打开，外部滚动时关闭避
   assert.match(source, /window\.addEventListener\('scroll', handleViewportScroll, true\)/);
 });
 
+test('统一 Select 在视窗底部空间不足时向上展开并限制菜单高度', () => {
+  assert.match(source, /const spaceBelow = window\.innerHeight - rect\.bottom - VIEWPORT_GUTTER/);
+  assert.match(source, /const spaceAbove = rect\.top - VIEWPORT_GUTTER/);
+  assert.match(source, /const placement = spaceBelow >= spaceAbove \? 'bottom' : 'top'/);
+  assert.match(source, /maxHeight: Math\.min\(MAX_MENU_HEIGHT, availableSpace\)/);
+  assert.match(source, /bottom: menuPosition\.bottom/);
+});
+
 test('统一 Select 保留禁用项、占位项、错误态和最小菜单项高度', () => {
   assert.match(source, /option\.disabled/);
   assert.match(source, /const menuOptions = useMemo/);

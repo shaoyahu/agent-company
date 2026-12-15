@@ -1,4 +1,11 @@
 import { apiUrl } from '../runtime/runtimeConfig';
+import {
+  parseApprovalMutationResponse,
+  parseExecutionDetailResponse,
+  parseExecutionEventsResponse,
+  parseExecutionListResponse,
+  parseExecutionMutationResponse,
+} from '../features/execution/executionDtos';
 
 // 简化的 API client
 
@@ -40,6 +47,190 @@ export interface Project {
   metadata: Record<string, unknown>;
 }
 
+export interface RepositoryBinding {
+  id: string;
+  projectId: string;
+  repositoryRoot: string;
+  repositoryIdentity: string;
+  branch: string | null;
+  head: string;
+  dirty: boolean;
+  lockedByExecutions: boolean;
+  executionCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ExecutionPermission =
+  | 'workspace.read'
+  | 'workspace.write'
+  | 'workspace.delete'
+  | 'workspace.readOutside'
+  | 'workspace.writeOutside'
+  | 'workspace.sensitiveRead'
+  | 'command.verify'
+  | 'command.general'
+  | 'command.installDependencies'
+  | 'command.longRunning'
+  | 'command.systemMutation'
+  | 'git.inspect'
+  | 'git.commitManagedBranch'
+  | 'git.modifyCurrentBranch'
+  | 'git.destructive'
+  | 'git.historyRewrite'
+  | 'git.remoteWrite'
+  | 'git.remoteConfig'
+  | 'git.merge'
+  | 'network.harness'
+  | 'network.general'
+  | `connector.invoke:${string}`
+  | `connector.publish:${string}`;
+
+export type PermissionDecision = 'allow' | 'ask' | 'deny';
+export type EnforcementLevel = 'enforced' | 'delegated' | 'audited';
+
+export interface ExecutionCapability {
+  enforcement: EnforcementLevel;
+  supportsAsk: boolean;
+}
+
+export interface UnavailableConnector {
+  id: string;
+  name: string;
+}
+
+export interface ExecutionPermissionSettings {
+  enabled: boolean;
+  permissions: Record<string, PermissionDecision>;
+  availablePermissions: string[];
+  capabilities: Record<string, ExecutionCapability>;
+  unavailableConnectors: UnavailableConnector[];
+}
+
+export interface ExecutionRun {
+  id: string;
+  projectId: string;
+  workflowNodeId?: string;
+  agentId: string;
+  executorId: string;
+  baseCommit: string;
+  managedBranch: string;
+  status:
+    | 'created'
+    | 'preparing'
+    | 'running'
+    | 'awaiting_approval'
+    | 'verifying'
+    | 'committing'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'security_blocked';
+  reviewStatus: 'pending' | 'accepted' | 'rework' | 'discarded';
+  cleanupStatus: 'pending' | 'running' | 'completed' | 'failed';
+  startedAt?: number;
+  completedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  executionRunId: string;
+  workflowNodeId?: string;
+  agentId: string;
+  executorId: string;
+  scope: { type: 'run'; id: string };
+  permission: ExecutionPermission;
+  operation: Record<string, unknown>;
+  enforcement: EnforcementLevel;
+  status: 'pending' | 'resolved' | 'expired' | 'cancelled';
+  decision?: PermissionDecision;
+  expiresAt: number;
+  resolvedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ExecutionRunRealtime = Pick<
+  ExecutionRun,
+  | 'id'
+  | 'projectId'
+  | 'workflowNodeId'
+  | 'agentId'
+  | 'executorId'
+  | 'baseCommit'
+  | 'managedBranch'
+  | 'status'
+  | 'reviewStatus'
+  | 'cleanupStatus'
+  | 'startedAt'
+  | 'completedAt'
+  | 'createdAt'
+  | 'updatedAt'
+>;
+
+export type ApprovalRequestRealtime = ApprovalRequest;
+
+export type ExecutionSocketEvent =
+  | {
+      type: 'execution_updated';
+      run: ExecutionRunRealtime;
+    }
+  | {
+      type: 'execution_event';
+      projectId: string;
+      runId: string;
+      event: ExecutionEvent;
+    }
+  | {
+      type: 'approval_requested';
+      projectId: string;
+      approval: ApprovalRequestRealtime;
+    };
+
+export interface ExecutionEvent {
+  id: string;
+  executionRunId: string;
+  sequence: number;
+  type:
+    | 'started'
+    | 'status'
+    | 'log'
+    | 'command'
+    | 'permission_requested'
+    | 'permission_resolved'
+    | 'verification'
+    | 'artifact'
+    | 'security';
+  payload: Record<string, unknown>;
+  truncated: boolean;
+  createdAt: number;
+}
+
+export interface ExecutionArtifact {
+  id: string;
+  type:
+    | 'git_diff'
+    | 'git_commit'
+    | 'changed_files'
+    | 'test_report'
+    | 'execution_log'
+    | 'prd'
+    | 'design'
+    | 'code'
+    | 'test'
+    | 'doc'
+    | 'video'
+    | 'audio'
+    | 'image'
+    | 'other';
+  fileName: string;
+  size?: number;
+  sha?: string;
+  metadata: Record<string, unknown>;
+}
+
 export interface Task {
   id: string;
   projectId: string;
@@ -65,7 +256,12 @@ export interface WorkflowNodeOutputInput {
   sourceName: string;
   outputText: string;
   outputFileRefs: string[];
+  outputArtifactIds: string[];
 }
+
+export type WorkflowNodeControlResult =
+  | { type: 'condition'; matched: boolean }
+  | { type: 'loop'; action: 'continue' | 'end' };
 
 export interface WorkflowNodeOutput {
   id: string;
@@ -79,27 +275,11 @@ export interface WorkflowNodeOutput {
   outputText: string;
   outputTaskIds: string[];
   outputFileRefs: string[];
+  outputArtifactIds: string[];
+  controlResult?: WorkflowNodeControlResult;
   error?: string;
   createdAt: number;
   completedAt?: number;
-}
-
-export interface WorkflowTaskTemplate {
-  phase: string;
-  department: string;
-  assigneeHint: string;
-  title: string;
-  promptTemplate: string;
-  dependsOn: string[];
-  parallel?: boolean;
-  guided?: WorkflowTaskTemplateGuidedConfig;
-}
-
-export interface WorkflowTaskTemplateGuidedConfig {
-  taskType: 'frontend' | 'backend' | 'design' | 'test' | 'review' | 'custom';
-  deliverables: string[];
-  acceptanceCriteria: string[];
-  promptMode?: 'generated' | 'custom';
 }
 
 export type WorkflowCondition = {
@@ -133,6 +313,11 @@ export type WorkflowNode =
       agentId: string;
       inputNodeIds: string[];
       prompt: string;
+      verificationCommands?: Array<{
+        command: string;
+        args: string[];
+        timeoutMs: number;
+      }>;
     })
   | (WorkflowNodeBase & {
       type: 'condition';
@@ -178,10 +363,7 @@ export interface WorkflowDefinition {
   id: string;
   name: string;
   description?: string;
-  stages: string[];
-  templates: Record<string, WorkflowTaskTemplate[]>;
   graph: WorkflowGraph;
-  legacyCompatible: boolean;
   builtIn?: boolean;
   createdAt?: number;
   updatedAt?: number;
@@ -388,6 +570,10 @@ function projectPath(id: string): string {
   return `/projects/${encodeURIComponent(id)}`;
 }
 
+function executionPath(runId: string): string {
+  return `/executions/${encodeURIComponent(runId)}`;
+}
+
 export const api = {
   company: () => http('GET', '/company') as Promise<CompanyInfo>,
   conversations: () =>
@@ -456,6 +642,68 @@ export const api = {
       messages: Message[];
       workflowNodeOutputs: WorkflowNodeOutput[];
     }>,
+  repository: (projectId: string) =>
+    http('GET', `${projectPath(projectId)}/repository`) as Promise<{
+      repository: RepositoryBinding | null;
+    }>,
+  bindRepository: (projectId: string, input: { path: string }) =>
+    http('PUT', `${projectPath(projectId)}/repository`, input) as Promise<{
+      repository: RepositoryBinding;
+    }>,
+  unbindRepository: (projectId: string) =>
+    http('DELETE', `${projectPath(projectId)}/repository`) as Promise<{
+      ok: true;
+    }>,
+  executionPermissions: (projectId: string) =>
+    http(
+      'GET',
+      `${projectPath(projectId)}/execution-permissions`,
+    ) as Promise<ExecutionPermissionSettings>,
+  updateExecutionPermissions: (
+    projectId: string,
+    permissions: Partial<Record<ExecutionPermission, PermissionDecision>>,
+  ) =>
+    http('PUT', `${projectPath(projectId)}/execution-permissions`, {
+      permissions,
+    }) as Promise<ExecutionPermissionSettings>,
+  executions: (projectId: string) =>
+    http('GET', `${projectPath(projectId)}/executions`)
+      .then(parseExecutionListResponse),
+  execution: (runId: string) =>
+    http('GET', executionPath(runId))
+      .then(parseExecutionDetailResponse),
+  executionEvents: (
+    runId: string,
+    options: { afterSequence?: number; limit?: number } = {},
+  ) => {
+    const query = new URLSearchParams();
+    if (options.afterSequence !== undefined) {
+      query.set('afterSequence', String(options.afterSequence));
+    }
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return http('GET', `${executionPath(runId)}/events${suffix}`)
+      .then(parseExecutionEventsResponse);
+  },
+  cancelExecution: (runId: string) =>
+    http('POST', `${executionPath(runId)}/cancel`, {})
+      .then(parseExecutionMutationResponse),
+  discardExecution: (runId: string) =>
+    http('POST', `${executionPath(runId)}/discard`, {})
+      .then(parseExecutionMutationResponse),
+  reviewExecution: (runId: string, decision: 'accept' | 'rework') =>
+    http('POST', `${executionPath(runId)}/review`, { decision })
+      .then(parseExecutionMutationResponse),
+  resolveApproval: (
+    runId: string,
+    approvalId: string,
+    decision: 'allow' | 'deny',
+  ) =>
+    http(
+      'POST',
+      `${executionPath(runId)}/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      { decision },
+    ).then(parseApprovalMutationResponse),
   createProject: (data: {
     title: string;
     description?: string;
@@ -532,7 +780,6 @@ export const api = {
     type: 'anthropic' | 'openai';
     apiKey?: string;
     endpoint?: string;
-    path?: string;
     model: string;
     maxTokens?: number;
     temperature?: number;

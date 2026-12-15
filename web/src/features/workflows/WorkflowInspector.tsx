@@ -3,21 +3,23 @@ import type { WorkflowCondition, WorkflowEdge, WorkflowGraph, WorkflowNode } fro
 import { Button } from '../../components/ui/Button';
 import { Input, Textarea } from '../../components/ui/Input';
 import { Select, type SelectOption } from '../../components/ui/Select';
-import { availableWorkflowEdgeKinds } from './workflowModel';
+import {
+  availableWorkflowEdgeKinds,
+  createVerificationCommand,
+  removeVerificationCommand,
+  updateVerificationCommand,
+} from './workflowModel';
 import { NodeInputSelector } from './NodeInputSelector';
 
 type LlmCondition = Extract<WorkflowCondition, { type: 'llm_judgment' }>;
 
 export type SelectedWorkflowElement = { kind: 'node'; id: string } | { kind: 'edge'; id: string };
-export interface WorkflowProviderOption { id: string; model?: string; }
 export interface WorkflowAgentOption { id: string; name: string; role: string; }
 
 interface WorkflowInspectorProps {
   graph: WorkflowGraph;
   selectedElement: SelectedWorkflowElement;
-  providers?: WorkflowProviderOption[];
   agents?: WorkflowAgentOption[];
-  providerLabel: (providerId: string, providers?: WorkflowProviderOption[]) => string;
   onChange: (graph: WorkflowGraph) => void;
   onClose: () => void;
   onDelete: (selected: SelectedWorkflowElement) => void;
@@ -67,7 +69,170 @@ function StageFields({ node, graph, agents, onChange }: {
     <NodeInputSelector graph={graph} nodeId={node.id} selectedIds={node.inputNodeIds ?? []} onChange={inputNodeIds => onChange({ ...node, inputNodeIds })} />
     <Textarea label="提示词" value={node.prompt ?? ''} placeholder="请输入" maxLength={4000} rows={5} hint={`${[...(node.prompt ?? '')].length}/4000`} onChange={event => onChange({ ...node, prompt: event.target.value })} />
     <AgentSelect label="选择 Agent" value={node.agentId ?? ''} agents={agents} onChange={agentId => onChange({ ...node, agentId })} />
+    <VerificationCommandsEditor node={node} onChange={onChange} />
   </>;
+}
+
+function VerificationCommandsEditor({
+  node,
+  onChange,
+}: {
+  node: Extract<WorkflowNode, { type: 'stage' }>;
+  onChange: (next: WorkflowNode) => void;
+}) {
+  const commands = node.verificationCommands ?? [];
+  const updateCommands = (
+    verificationCommands: NonNullable<typeof node.verificationCommands>,
+  ) => onChange({ ...node, verificationCommands });
+
+  return (
+    <section
+      className="workflow-verification"
+      aria-labelledby={`verification-${node.id}`}
+    >
+      <div className="workflow-inspector__section-title">
+        <span id={`verification-${node.id}`}>验证命令</span>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          icon={<Plus size={13} />}
+          onClick={() => updateCommands([
+            ...commands,
+            createVerificationCommand(),
+          ])}
+        >
+          添加命令
+        </Button>
+      </div>
+      <p className="workflow-verification__hint">
+        按顺序执行，仅接受绝对命令路径；不会自动填入默认命令。
+      </p>
+      {commands.length === 0 && (
+        <div className="workflow-inspector__empty">尚未配置验证命令</div>
+      )}
+      {commands.map((command, commandIndex) => {
+        const commandError = command.command.trim() === ''
+          ? '请输入绝对命令路径'
+          : command.command.startsWith('/')
+            ? undefined
+            : '命令必须是绝对路径';
+        const timeoutError = Number.isSafeInteger(command.timeoutMs)
+          && command.timeoutMs >= 1
+          && command.timeoutMs <= 300_000
+          ? undefined
+          : '超时时间必须是 1 到 300000 毫秒之间的整数';
+        return (
+          <div className="workflow-verification-command" key={commandIndex}>
+            <div className="workflow-verification-command__header">
+              <strong>命令 {commandIndex + 1}</strong>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-label={`删除验证命令 ${commandIndex + 1}`}
+                icon={<X size={13} />}
+                onClick={() => updateCommands(
+                  removeVerificationCommand(commands, commandIndex),
+                )}
+              >
+                删除
+              </Button>
+            </div>
+            <Input
+              label="绝对命令路径"
+              value={command.command}
+              placeholder="/usr/bin/npm"
+              mono
+              size="sm"
+              error={commandError}
+              onChange={event => updateCommands(updateVerificationCommand(
+                commands,
+                commandIndex,
+                { command: event.target.value },
+              ))}
+            />
+            <div className="workflow-verification-args">
+              <div className="workflow-inspector__section-title">
+                <span>参数</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  icon={<Plus size={13} />}
+                  onClick={() => updateCommands(updateVerificationCommand(
+                    commands,
+                    commandIndex,
+                    { args: [...command.args, ''] },
+                  ))}
+                >
+                  添加参数
+                </Button>
+              </div>
+              {command.args.length === 0 && (
+                <div className="workflow-verification-args__empty">无参数</div>
+              )}
+              {command.args.map((argument, argumentIndex) => (
+                <div
+                  className="workflow-verification-arg"
+                  key={argumentIndex}
+                >
+                  <Input
+                    aria-label={`命令 ${commandIndex + 1} 参数 ${argumentIndex + 1}`}
+                    value={argument}
+                    placeholder={`参数 ${argumentIndex + 1}`}
+                    mono
+                    size="sm"
+                    error={argument.includes('\0') ? '参数不能包含空字符' : undefined}
+                    onChange={event => {
+                      const args = [...command.args];
+                      args[argumentIndex] = event.target.value;
+                      updateCommands(updateVerificationCommand(
+                        commands,
+                        commandIndex,
+                        { args },
+                      ));
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`删除命令 ${commandIndex + 1} 参数 ${argumentIndex + 1}`}
+                    icon={<X size={13} />}
+                    onClick={() => updateCommands(updateVerificationCommand(
+                      commands,
+                      commandIndex,
+                      {
+                        args: command.args.filter(
+                          (_, index) => index !== argumentIndex,
+                        ),
+                      },
+                    ))}
+                  />
+                </div>
+              ))}
+            </div>
+            <Input
+              label="超时时间 (ms)"
+              type="number"
+              min={1}
+              max={300_000}
+              step={1}
+              value={Number.isFinite(command.timeoutMs) ? command.timeoutMs : ''}
+              size="sm"
+              error={timeoutError}
+              onChange={event => updateCommands(updateVerificationCommand(
+                commands,
+                commandIndex,
+                { timeoutMs: Number(event.target.value) },
+              ))}
+            />
+          </div>
+        );
+      })}
+    </section>
+  );
 }
 
 function ConditionConfig({ condition, agents, graph, nodeId, allowedInputIds, onChange }: {

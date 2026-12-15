@@ -1,4 +1,6 @@
+import { isAbsolute } from 'node:path';
 import type { WorkflowTaskTemplate } from '../types/company.js';
+import type { VerificationCommand } from '../execution/gitGuard.js';
 import type {
   LlmCondition,
   WorkflowCondition,
@@ -9,6 +11,7 @@ import type {
 } from './model.js';
 
 const LOOP_ITERATION_LIMITS = new Set([3, 10, 20, 40, 100]);
+const MAX_VERIFICATION_TIMEOUT_MS = 300_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -36,6 +39,33 @@ function maxIterations(value: unknown): 3 | 10 | 20 | 40 | 100 | null {
   if (value <= 20) return 20;
   if (value <= 40) return 40;
   return 100;
+}
+
+export function normalizeVerificationCommands(
+  value: unknown,
+): VerificationCommand[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error('阶段验证命令必须是数组');
+  return value.map((item) => {
+    if (
+      !isRecord(item)
+      || !isNonBlankString(item.command)
+      || !isAbsolute(item.command)
+      || item.command.includes('\0')
+      || !Array.isArray(item.args)
+      || item.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
+      || !Number.isSafeInteger(item.timeoutMs)
+      || (item.timeoutMs as number) < 1
+      || (item.timeoutMs as number) > MAX_VERIFICATION_TIMEOUT_MS
+    ) {
+      throw new Error('阶段验证命令配置无效');
+    }
+    return {
+      command: item.command,
+      args: [...item.args] as string[],
+      timeoutMs: item.timeoutMs as number,
+    };
+  });
 }
 
 function normalizeLlmCondition(value: unknown): LlmCondition {
@@ -91,6 +121,13 @@ export function normalizeWorkflowGraph(value: unknown): WorkflowGraph {
           agentId: typeof rawValue.agentId === 'string' ? rawValue.agentId : '',
           inputNodeIds: inputIds(rawValue.inputNodeIds),
           prompt: typeof rawValue.prompt === 'string' ? rawValue.prompt : legacyPrompt,
+          ...(rawValue.verificationCommands === undefined
+            ? {}
+            : {
+                verificationCommands: normalizeVerificationCommands(
+                  rawValue.verificationCommands,
+                ),
+              }),
         });
         break;
       }
@@ -204,20 +241,41 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   if (!isRecord(graph) || graph.version !== 1 || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
     return ['流程图必须包含 version=1、nodes 数组和 edges 数组'];
   }
-  const nodes = graph.nodes;
-  const edges = graph.edges;
+  const rawNodes = graph.nodes as unknown[];
+  const rawEdges = graph.edges as unknown[];
+  const nodes = rawNodes.filter(isRecord) as unknown as WorkflowNode[];
+  const edges = rawEdges.filter(isRecord) as unknown as WorkflowEdge[];
+  const nodeTypes = new Set(['start', 'stage', 'condition', 'loop_start', 'loop_end', 'end']);
+  const edgeTypes = new Set(['default', 'condition', 'loop_back']);
   const nodesById = new Map<string, WorkflowNode>();
-  for (const node of nodes) {
+  for (const rawNode of rawNodes) {
+    if (!isRecord(rawNode)) {
+      errors.push('流程图节点格式无效');
+      continue;
+    }
+    const node = rawNode as unknown as WorkflowNode;
     if (!isNonBlankString(node.id)) {
       errors.push('节点 ID 不能为空');
       continue;
     }
     if (nodesById.has(node.id)) errors.push(`存在重复的节点 ID“${node.id}”`);
     nodesById.set(node.id, node);
+    if (!nodeTypes.has(node.type)) {
+      errors.push(`不支持的流程图节点类型：${String(node.type)}`);
+      continue;
+    }
     if (node.type === 'stage') {
       if (!isNonBlankString(node.stage) || !isNonBlankString(node.name)) errors.push(`阶段节点“${node.id}”的标识和名称不能为空`);
-      if (!isNonBlankString(node.agentId)) errors.push(`阶段节点“${node.id}”必须选择 Agent`);
       if (!Array.isArray(node.inputNodeIds) || node.inputNodeIds.some(id => !isNonBlankString(id))) errors.push(`阶段节点“${node.id}”的接收信息必须是节点 ID 数组`);
+      try {
+        normalizeVerificationCommands(node.verificationCommands);
+      } catch (error) {
+        errors.push(
+          `阶段节点“${node.id}”验证命令无效：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
     }
     if (node.type === 'condition') {
       if (!isNonBlankString(node.name)) errors.push(`条件节点“${node.id}”的名称不能为空`);
@@ -238,9 +296,18 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   if (nodes.filter(node => node.type === 'end').length < 1) errors.push('流程图至少需要一个 end 节点');
 
   const edgesBySource = new Map<string, WorkflowEdge[]>();
-  for (const edge of edges) {
+  for (const rawEdge of rawEdges) {
+    if (!isRecord(rawEdge)) {
+      errors.push('流程图边格式无效');
+      continue;
+    }
+    const edge = rawEdge as unknown as WorkflowEdge;
     if (!isNonBlankString(edge.id) || !isNonBlankString(edge.source) || !isNonBlankString(edge.target)) {
       errors.push('边 ID、起点和终点不能为空');
+      continue;
+    }
+    if (!edgeTypes.has(edge.type)) {
+      errors.push(`不支持的流程图边类型：${String(edge.type)}`);
       continue;
     }
     if (!nodesById.has(edge.source) || !nodesById.has(edge.target)) errors.push(`边“${edge.id}”引用了不存在的节点`);
@@ -288,7 +355,9 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
       pending.push(...(incoming.get(current) ?? []));
     }
     for (const inputNodeId of Array.isArray(node.inputNodeIds) ? node.inputNodeIds : []) {
-      if (!upstream.has(inputNodeId)) errors.push(`节点“${node.id}”的接收信息“${inputNodeId}”不是图上游节点`);
+      if (!upstream.has(inputNodeId) && !isLoopFeedbackInput(graph, node.id, inputNodeId)) {
+        errors.push(`节点“${node.id}”的接收信息“${inputNodeId}”不是图上游节点`);
+      }
     }
   }
   for (const edge of edges) {
@@ -315,12 +384,58 @@ function errorsForGraph(graph: WorkflowGraph): string[] {
   return [...new Set(errors)];
 }
 
+function isLoopFeedbackInput(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+  sourceNodeId: string,
+): boolean {
+  const source = graph.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'loop_end' }> => (
+      node.id === sourceNodeId && node.type === 'loop_end'
+    ),
+  );
+  if (!source || targetNodeId === source.id || targetNodeId === source.startNodeId) return false;
+
+  const start = graph.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'loop_start' }> => (
+      node.id === source.startNodeId
+      && node.type === 'loop_start'
+      && node.loopId === source.loopId
+    ),
+  );
+  if (!start) return false;
+
+  const visited = new Set<string>();
+  const pending = [start.id];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || visited.has(current) || current === source.id) continue;
+    if (current === targetNodeId) return true;
+    visited.add(current);
+    pending.push(
+      ...graph.edges
+        .filter((edge) => edge.source === current && edge.type !== 'loop_back')
+        .map((edge) => edge.target),
+    );
+  }
+  return false;
+}
+
+export function getLoopFeedbackInputNodeIds(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+): string[] {
+  if (!isNonBlankString(targetNodeId)) return [];
+  return graph.nodes
+    .filter((node) => node.type === 'loop_end' && isLoopFeedbackInput(graph, targetNodeId, node.id))
+    .map((node) => node.id);
+}
+
 function validateCondition(condition: LlmCondition, label: string, errors: string[]): void {
   if (!isRecord(condition) || condition.type !== 'llm_judgment') {
     errors.push(`${label}必须使用 LLM 判断`);
     return;
   }
-  if (!isNonBlankString(condition.agentId)) errors.push(`${label}的 agentId 不能为空`);
   if (!isNonBlankString(condition.prompt)) errors.push(`${label}的 prompt 不能为空`);
   if (!Array.isArray(condition.inputNodeIds) || condition.inputNodeIds.some(id => !isNonBlankString(id))) errors.push(`${label}的 inputNodeIds 必须是节点 ID 数组`);
 }

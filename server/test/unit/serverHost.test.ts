@@ -1,7 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +17,17 @@ import {
   startAgentCompanyServer,
   type RunningServer,
 } from '../../src/bootstrap.js';
+import { closeDB, getDB } from '../../src/store/db.js';
+import { AgentRepo } from '../../src/store/org.js';
+import { ProviderRepo } from '../../src/store/providers.js';
+import { CustomToolRepo } from '../../src/store/customTools.js';
+import { ProjectRepo } from '../../src/store/repository.js';
+import {
+  ApprovalRequestRepo,
+  ExecutionEventRepo,
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
 
 function makeDataDir(): string {
   return mkdtempSync(join(tmpdir(), 'agent-company-host-'));
@@ -93,6 +111,26 @@ test('CORS 预检允许 PATCH,避免桌面端保存会话资料 Failed to fetch'
 test('显式 companyRoot 不受进程 cwd 影响并承载默认项目目录', async () => {
   const dataDir = makeDataDir();
   const companyRoot = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProviderRepo().upsert({
+    id: 'test-llm',
+    type: 'openai',
+    apiKey: 'test-key',
+    endpoint: 'https://api.example.com/v1',
+    model: 'gpt-4o-mini',
+    enabled: true,
+  });
+  new AgentRepo().upsert({
+    id: 'default-agent',
+    name: '默认 Agent',
+    department: '研发',
+    role: 'worker',
+    llm: 'test-llm',
+    systemPrompt: '',
+    tools: [],
+    enabled: true,
+  });
+  closeDB();
   const server = await startAgentCompanyServer({
     port: 0,
     dataDir,
@@ -111,6 +149,159 @@ test('显式 companyRoot 不受进程 cwd 影响并承载默认项目目录', as
       true,
       '默认项目目录必须位于显式 companyRoot',
     );
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+    removeDataDir(companyRoot);
+  }
+});
+
+test('生产 Server 注册仓库执行路由并通过 RepositoryManager 真实绑定仓库', async () => {
+  const dataDir = makeDataDir();
+  const companyRoot = makeDataDir();
+  const repositoryRoot = makeDataDir();
+  const plainDirectory = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProjectRepo().create({
+    id: 'repository-api-project',
+    title: '仓库 API 项目',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {},
+  });
+  closeDB();
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repositoryRoot });
+  execFileSync('git', ['config', 'user.name', '测试用户'], { cwd: repositoryRoot });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repositoryRoot });
+  writeFileSync(join(repositoryRoot, 'README.md'), '# 测试\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repositoryRoot });
+  execFileSync('git', ['commit', '-m', '初始化'], { cwd: repositoryRoot });
+
+  const server = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    const invalidBind = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: plainDirectory }),
+      },
+    );
+    assert.equal(invalidBind.status, 400);
+    assert.match(
+      (await invalidBind.json() as { error: string }).error,
+      /不是 Git 仓库/,
+    );
+
+    const bind = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: repositoryRoot }),
+      },
+    );
+    assert.equal(bind.status, 200, await bind.text());
+
+    const detail = await fetch(
+      `${server.origin}/api/projects/repository-api-project/repository`,
+    );
+    assert.equal(detail.status, 200);
+    const body = await detail.json() as {
+      repository: { projectId: string; repositoryRoot: string };
+    };
+    assert.equal(body.repository.projectId, 'repository-api-project');
+    assert.equal(body.repository.repositoryRoot, realpathSync(repositoryRoot));
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+    removeDataDir(companyRoot);
+    removeDataDir(repositoryRoot);
+    removeDataDir(plainDirectory);
+  }
+});
+
+test('生产 Server 在接受请求前依序恢复遗留授权和其他中断运行', async () => {
+  const dataDir = makeDataDir();
+  const companyRoot = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProjectRepo().create({
+    id: 'recovery-project',
+    title: '启动恢复项目',
+    boss: '球球',
+    status: 'dev',
+    phase: 'dev',
+    metadata: {},
+  });
+  new RepositoryBindingRepo().create({
+    id: 'recovery-binding',
+    projectId: 'recovery-project',
+    repositoryRoot: '/tmp/recovery-repository',
+    repositoryIdentity: 'recovery-identity',
+  });
+  const runs = new ExecutionRunRepo();
+  const makeRun = (id: string, status: 'running' | 'awaiting_approval') => ({
+    id,
+    projectId: 'recovery-project',
+    workflowNodeId: 'node-dev',
+    agentId: 'agent-dev',
+    executorId: 'claude-code',
+    repositoryBindingId: 'recovery-binding',
+    idempotencyKey: `recovery:${id}`,
+    baseCommit: 'a'.repeat(40),
+    managedBranch: `agent/recovery-project/${id}`,
+    worktreePath: `/tmp/worktrees/recovery-project/${id}`,
+    status,
+    permissionSnapshot: {
+      'workspace.read': 'allow' as const,
+    },
+    reviewStatus: 'pending' as const,
+  });
+  runs.create(makeRun('run-with-approval', 'awaiting_approval'));
+  runs.create(makeRun('run-without-approval', 'running'));
+  new ApprovalRequestRepo().create({
+    id: 'approval-before-restart',
+    executionRunId: 'run-with-approval',
+    permission: 'workspace.delete',
+    operation: { path: 'src/old.ts' },
+    expiresAt: Date.now() + 60_000,
+  });
+  closeDB();
+
+  const server = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  try {
+    for (const runId of ['run-with-approval', 'run-without-approval']) {
+      const response = await fetch(`${server.origin}/api/executions/${runId}`);
+      assert.equal(response.status, 200);
+      const body = await response.json() as {
+        execution: { status: string; error?: string };
+      };
+      assert.equal(body.execution.status, 'failed');
+      assert.equal(body.execution.error, undefined);
+      assert.match(new ExecutionRunRepo().get(runId)?.error ?? '', /服务重启/);
+    }
+
+    const approvals = new ApprovalRequestRepo();
+    assert.equal(
+      approvals.get('approval-before-restart')?.status,
+      'expired',
+    );
+    const events = new ExecutionEventRepo();
+    for (const runId of ['run-with-approval', 'run-without-approval']) {
+      const failedEvents = events.list(runId, 0, 100).filter((event) => (
+        event.type === 'status' && event.payload.status === 'failed'
+      ));
+      assert.equal(failedEvents.length, 1, `${runId} 只能写入一次失败状态事件`);
+    }
   } finally {
     await server.close();
     removeDataDir(dataDir);
@@ -251,6 +442,555 @@ test('数据导入接口缺 fileBase64 返回中文错误', async () => {
     const data = await response.json() as { error: string };
     assert.equal(response.status, 400);
     assert.match(data.error, /fileBase64/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('数据导入接口接受大于 Fastify 默认限制的备份请求体', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/data/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileBase64: 'A'.repeat(2 * 1024 * 1024) }),
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.doesNotMatch(data.error, /too large|过大/i);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('更新 Provider 拒绝 null 请求体，不进行空更新', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    new ProviderRepo().upsert({
+      id: 'null-body-provider',
+      type: 'openai',
+      apiKey: 'test-key',
+      endpoint: 'https://api.example.com/v1',
+      model: 'test-model',
+      enabled: true,
+    });
+
+    const response = await fetch(`${server.origin}/api/providers/null-body-provider`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('Provider API 拒绝已废弃且不会生效的 path 配置', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/providers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'legacy-path-provider',
+        type: 'openai',
+        apiKey: 'test-key',
+        endpoint: 'https://api.example.com/v1/chat/completions',
+        path: '/ignored-path',
+        model: 'test-model',
+      }),
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /path.*不再支持/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('创建部门拒绝 null 请求体，不抛出服务端错误', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/departments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('创建 Agent 拒绝 null 请求体，不抛出服务端错误', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('创建工具拒绝 null 请求体，不抛出服务端错误', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/tools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('测试工具拒绝 null 请求体，不进入工具执行', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/tools/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('安装技能拒绝 null 请求体，不进入安装分支', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/skills/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('设置助手拒绝 null 请求体，不进入 LLM 调用', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/settings/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('Provider API 拒绝非法模型参数', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const [key, value] of [
+      ['maxTokens', 0],
+      ['maxTokens', 1.5],
+      ['maxTokens', 1_000_001],
+      ['temperature', -0.1],
+      ['temperature', 2.1],
+      ['temperature', '0.7'],
+    ]) {
+      const response = await fetch(`${server.origin}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: `bad-${key}-${String(value).replace('.', '-')}`,
+          type: 'openai',
+          apiKey: 'test-key',
+          model: 'test-model',
+          [key]: value,
+        }),
+      });
+      const data = await response.json() as { error: string };
+      assert.equal(response.status, 400);
+      assert.match(data.error, new RegExp(key));
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('Provider API 拒绝非字符串凭据和模型', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const body of [
+      { id: 'bad-key', type: 'openai', apiKey: { value: 'key' }, model: 'test-model' },
+      { id: 'bad-model', type: 'openai', apiKey: 'test-key', model: { name: 'test-model' } },
+    ]) {
+      const response = await fetch(`${server.origin}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 400);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具测试拒绝非对象 config 和 input', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const body of [
+      { type: 'prompt', config: [], input: {} },
+      { type: 'prompt', config: { template: '你好 {{name}}' }, input: null },
+      { type: 'prompt', config: { template: '你好 {{name}}' }, input: [] },
+    ]) {
+      const response = await fetch(`${server.origin}/api/tools/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json() as { error: string };
+      assert.equal(response.status, 400);
+      assert.match(data.error, /config|input/);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具保存拒绝非对象 config', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/tools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'bad-config', type: 'prompt', config: [] }),
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /config 必须是对象/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具保存拒绝非字符串标量和非布尔 enabled', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const body of [
+      { id: { value: 'bad' }, name: 'tool-id', type: 'prompt', config: {} },
+      { name: 'tool-description', type: 'prompt', description: { text: 'bad' }, config: {} },
+      { name: 'tool-enabled', type: 'prompt', enabled: 'yes', config: {} },
+    ]) {
+      const response = await fetch(`${server.origin}/api/tools`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 400);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具新建和更新统一执行 Connector 安全 ID 约束', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const id of [
+      '',
+      '   ',
+      '__proto__',
+      '__PROTO__',
+      'constructor',
+      'Constructor',
+      'prototype',
+      'PROTOTYPE',
+      '_tool',
+      '-tool',
+      'tool.name',
+      'tool/name',
+      '中文',
+      'a'.repeat(65),
+    ]) {
+      const response = await fetch(`${server.origin}/api/tools`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          name: 'safe-name',
+          type: 'prompt',
+          config: { template: 'ok' },
+        }),
+      });
+      assert.equal(response.status, 400, `${JSON.stringify(id)}: ${await response.text()}`);
+    }
+
+    const create = await fetch(`${server.origin}/api/tools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'Tool_ID-1',
+        name: 'Tool_ID-1',
+        type: 'prompt',
+        config: { template: 'ok' },
+      }),
+    });
+    assert.equal(create.status, 200, await create.text());
+
+    const bodyId = await fetch(`${server.origin}/api/tools/Tool_ID-1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'Constructor' }),
+    });
+    assert.equal(bodyId.status, 400, await bodyId.text());
+
+    new CustomToolRepo().upsert({
+      id: 'legacy.tool',
+      name: 'legacy-tool',
+      type: 'prompt',
+      description: '',
+      config: { template: 'ok' },
+      enabled: true,
+    });
+    const pathId = await fetch(`${server.origin}/api/tools/legacy.tool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ description: '不应更新' }),
+    });
+    assert.equal(pathId.status, 400, await pathId.text());
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具保存拒绝已禁用的 shell 类型', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const createResponse = await fetch(`${server.origin}/api/tools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'blocked-shell',
+        name: 'blocked-shell',
+        type: 'shell',
+        config: { command: 'echo unsafe', params: [] },
+      }),
+    });
+    const createData = await createResponse.json() as { error: string };
+    assert.equal(createResponse.status, 400);
+    assert.match(createData.error, /Shell 工具已禁用/);
+
+    new CustomToolRepo().upsert({
+      id: 'legacy-shell',
+      name: 'legacy-shell',
+      type: 'shell',
+      description: '',
+      config: { command: 'echo unsafe', params: [] },
+      enabled: true,
+    });
+    const updateResponse = await fetch(`${server.origin}/api/tools/legacy-shell`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ description: '不能更新 shell 工具' }),
+    });
+    const updateData = await updateResponse.json() as { error: string };
+    assert.equal(updateResponse.status, 400);
+    assert.match(updateData.error, /Shell 工具已禁用/);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('工具更新拒绝未知 type', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    new CustomToolRepo().upsert({
+      id: 'known-tool', name: 'known-tool', type: 'prompt', description: '',
+      config: { template: 'ok' }, enabled: true,
+    });
+    const response = await fetch(`${server.origin}/api/tools/known-tool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'unknown' }),
+    });
+    assert.equal(response.status, 400);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('设置助手拒绝非法消息项，不进入 LLM 调用', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const messages of [
+      [null],
+      [{ role: 'system', content: '越权指令' }],
+      [{ role: 'user', content: { text: '非文本' } }],
+    ]) {
+      const response = await fetch(`${server.origin}/api/settings/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tab: 'tools', messages }),
+      });
+      const data = await response.json() as { error: string };
+      assert.equal(response.status, 400);
+      assert.match(data.error, /messages/);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('技能安装拒绝非字符串 URL 而不返回 500', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/skills/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'url', url: 123 }),
+    });
+    assert.equal(response.status, 400);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('数据导入拒绝非字符串 fileBase64 而不返回 500', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/data/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileBase64: 1024 }),
+    });
+    assert.equal(response.status, 400);
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('其余字段型 API 拒绝 null 请求体', async () => {
+  const dataDir = makeDataDir();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    for (const path of [
+      '/api/agents/missing/test',
+      '/api/templates/apply',
+      '/api/providers',
+      '/api/workflows',
+      '/api/projects',
+      '/api/projects/missing/say',
+    ]) {
+      const response = await fetch(`${server.origin}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: 'null',
+      });
+      const data = await response.json() as { error: string };
+      assert.equal(response.status, 400, `${path} 必须拒绝 null 请求体`);
+      assert.match(data.error, /请求体必须是对象/, `${path} 应返回结构错误`);
+    }
+  } finally {
+    await server.close();
+    removeDataDir(dataDir);
+  }
+});
+
+test('Agent 对话拒绝 null 请求体，不触发执行', async () => {
+  const dataDir = makeDataDir();
+  getDB(join(dataDir, 'company.db'));
+  new ProviderRepo().upsert({
+    id: 'chat-llm',
+    type: 'openai',
+    apiKey: 'test-key',
+    endpoint: 'https://api.example.com/v1',
+    model: 'test-model',
+    enabled: true,
+  });
+  new AgentRepo().upsert({
+    id: 'chat-agent',
+    name: '聊天 Agent',
+    department: '研发',
+    role: 'worker',
+    llm: 'chat-llm',
+    systemPrompt: '',
+    tools: [],
+    enabled: true,
+  });
+  closeDB();
+  const server = await startAgentCompanyServer({ port: 0, dataDir });
+  try {
+    const response = await fetch(`${server.origin}/api/agents/chat-agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    const data = await response.json() as { error: string };
+    assert.equal(response.status, 400);
+    assert.match(data.error, /请求体必须是对象/);
   } finally {
     await server.close();
     removeDataDir(dataDir);

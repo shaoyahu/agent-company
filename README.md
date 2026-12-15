@@ -34,6 +34,29 @@ npm run dev
 - **API Server**: http://localhost:4000
 - **CLI**: `npm run ac -- status`
 
+## 本机 Git 仓库执行
+
+Agent Company 第一阶段提供的是**可信本机模式**。项目绑定 Git 仓库后，每次
+代码执行都会从已提交的 HEAD 创建独立 worktree 和 `agent/*` 分支；源分支、
+源工作目录及其中未提交的修改不会进入执行基线，也不会被自动改动。
+
+启动迁移旧项目时，只有明确判定为“不是 Git 仓库”的 `projectDir` 才继续使用
+旧自有目录模式。merge/rebase 中间状态、外部 Git filter、运行数据目录冲突、
+权限、IO 或其他仓库绑定失败会保留 `projectDir` 并记录迁移阻断原因；修复仓库
+后重新启动并成功绑定才会清除阻断。阻断期间不允许该项目直连执行 CLI 或文件
+工具。旧 `autoApprove` 迁移只补充尚不存在的项目权限，绝不覆盖用户已有的
+`allow`、`ask` 或 `deny`；高危 Git 与 Connector 发布权限仅在缺失时补默认
+`deny`。
+
+验证通过后，系统会在对应 `agent/*` 分支自动创建 commit，供用户查看 diff、
+文件列表、测试报告和执行日志。接受结果只更新审查状态，系统不会自动 push，
+也不会把 commit merge 到用户分支。
+
+权限页面中的 `enforced` 表示 Agent Company 能在操作前阻止该能力；
+`delegated` 和 `audited` 依赖本机 Harness 的能力或事后审计，**不等同于强
+沙箱**。因此这里只应接入可信 Executor。运行不可信代码需要后续容器或虚拟机
+隔离模式，当前版本不提供该安全边界。
+
 ## 📖 目录结构
 
 ```

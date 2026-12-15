@@ -294,14 +294,15 @@ export function mapStopReason(r: string | undefined): ChatResponse['stopReason']
 export function createEndpointRewriteFetch(endpoint: string): typeof globalThis.fetch {
   // endpoint 是完整 URL,例如 "https://api.example.com/v1/chat/completions"
   // 我们用 origin (scheme + host + port) 作为 base,把 path 拼回去
-  const u: URL = (() => {
-    try {
-      return new URL(endpoint);
-    } catch {
-      // fallback: 把 endpoint 当字符串处理(虽然不合法,但不抛错)
-      return new URL('https://invalid.local/');
-    }
-  })();
+  let u: URL;
+  try {
+    u = new URL(endpoint);
+  } catch {
+    throw new Error('endpoint 必须是合法的绝对 URL');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('endpoint 仅支持 http 或 https URL');
+  }
   const origin = u.origin;
   const pathWithQuery = (u.pathname || '/') + (u.search || '');
   return async (input, init) => {

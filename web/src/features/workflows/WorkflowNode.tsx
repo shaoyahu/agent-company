@@ -78,10 +78,28 @@ function SourceHandle({
   );
 }
 
+function ConditionSourceHandle({
+  id,
+  label,
+  top,
+}: {
+  id: string;
+  label: string;
+  top: string;
+}) {
+  return (
+    <>
+      <span className="workflow-node__exit-label" style={{ top }} aria-hidden="true">{label}</span>
+      <SourceHandle id={id} title={label} top={top} />
+    </>
+  );
+}
+
 export function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
   const node = data.workflowNode;
   const meta = nodeMeta(node.type);
   const Icon = meta.icon;
+  const conditionExitCount = Math.max(0, Math.min(5, data.conditionExitCount ?? 0));
 
   return (
     <div
@@ -111,12 +129,22 @@ export function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>
       {(node.type === 'start' || node.type === 'stage') && (
         <SourceHandle id="default" title="默认出口" top="50%" />
       )}
-        {node.type === 'condition' && <>
-          {['18%', '32%', '46%', '60%', '74%'].map((top, index) => (
-            <SourceHandle key={top} id={`condition-${index + 1}`} title={`条件出口 ${index + 1}`} top={top} />
-          ))}
-          <SourceHandle id="default" title="默认出口" top="90%" />
-        </>}
+        {node.type === 'condition' && (
+          <>
+            {Array.from({ length: conditionExitCount }, (_, index) => {
+              const top = `${((index + 1) / (conditionExitCount + 2)) * 100}%`;
+              return (
+                <ConditionSourceHandle
+                  key={`condition-${index + 1}`}
+                  id={`condition-${index + 1}`}
+                  label={`条件 ${index + 1}`}
+                  top={top}
+                />
+              );
+            })}
+            <ConditionSourceHandle id="default" label="默认出口" top={`${((conditionExitCount + 1) / (conditionExitCount + 2)) * 100}%`} />
+          </>
+        )}
       {node.type === 'loop_start' && (
         <>
           <Handle
@@ -126,7 +154,7 @@ export function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>
             title="继续循环返回"
             aria-label="继续循环返回连接点"
             aria-description="拖动此连接点创建连线"
-            className="workflow-node__handle workflow-node__handle--target"
+            className="workflow-node__handle workflow-node__handle--target workflow-node__handle--loop-top"
           />
           <SourceHandle id="default" title="进入循环体" top="50%" />
         </>

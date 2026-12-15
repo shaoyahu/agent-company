@@ -104,6 +104,25 @@ test('启用 Agent 且其 LLM 可用时流程 Agent 可用', () => {
   assert.equal(agentAvailable('available-agent'), true);
 });
 
+test('未选择 Agent 的内置流程使用首个可用 Agent 预检', () => {
+  const graph = makeGraph();
+  for (const node of graph.nodes) {
+    if (node.type === 'stage') node.agentId = '';
+    if (node.type === 'loop_end') node.exitCondition.agentId = '';
+  }
+  for (const edge of graph.edges) {
+    if (edge.type === 'condition') edge.condition.agentId = '';
+  }
+
+  const result = findUnavailableWorkflowAgent(
+    graph,
+    agentId => agentId === 'default-agent',
+    'default-agent',
+  );
+
+  assert.equal(result, null);
+});
+
 test('禁用、缺失 Agent 或 LLM 不可用时流程 Agent 不可用', () => {
   const agents: AgentConfig[] = [
     {

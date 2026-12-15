@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
 
+const MAX_ZIP_ENTRIES = 10_000;
+
 export interface ZipEntryInput {
   path: string;
   data: Buffer | string;
@@ -125,6 +127,9 @@ export function readZip(buffer: Buffer): ZipEntry[] {
 
   assertReadableRange(buffer, endOffset, 22);
   const count = buffer.readUInt16LE(endOffset + 10);
+  if (count > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP 文件数不能超过 ${MAX_ZIP_ENTRIES}`);
+  }
   const centralOffset = buffer.readUInt32LE(endOffset + 16);
   const entries: ZipEntry[] = [];
   let cursor = centralOffset;

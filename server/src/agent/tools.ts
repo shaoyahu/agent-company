@@ -1,4 +1,4 @@
-import { exec } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   readFileSync,
@@ -7,13 +7,23 @@ import {
   mkdirSync,
   statSync,
   readdirSync,
+  realpathSync,
+  openSync,
+  writeSync,
+  closeSync,
+  constants,
 } from 'node:fs';
 import { resolve, dirname, basename, relative, join, sep, isAbsolute } from 'node:path';
 import { glob as globFn } from 'node:fs/promises';
 import type { ToolDefinition } from '../llm/types.js';
-import { safeFetch } from '../utils/safeFetch.js';
+import type {
+  ExecutionPermission,
+  PermissionDecision,
+} from '../execution/model.js';
+import { readResponseText, safeFetch } from '../utils/safeFetch.js';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /**
  * 工具执行结果
@@ -41,10 +51,20 @@ export interface ToolContext {
   cwd: string;
   /** 公司根目录 */
   companyRoot: string;
+  /** project id */
+  projectId: string;
   /** agent id */
   agentId: string;
   /** task id */
   taskId: string;
+  /** 受管执行上下文中的统一权限入口；返回前可等待一次性授权。 */
+  authorize?: (
+    permission: ExecutionPermission,
+    operation: {
+      toolName: string;
+      input: Record<string, unknown>;
+    },
+  ) => Promise<PermissionDecision>;
 }
 
 class ToolRegistry {
@@ -117,7 +137,32 @@ function resolveWorkspacePath(cwd: string, requestedPath: unknown): string {
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error('路径必须位于当前项目工作目录内');
   }
+  const realWorkspace = realpathSync(workspace);
+  let existing = resolved;
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) throw new Error('路径必须位于当前项目工作目录内');
+    existing = parent;
+  }
+  const realExisting = realpathSync(existing);
+  const realRel = relative(realWorkspace, realExisting);
+  if (realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
+    throw new Error('路径不能通过符号链接离开当前项目工作目录');
+  }
   return resolved;
+}
+
+function writeWorkspaceFile(path: string, content: string): void {
+  const fd = openSync(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    writeSync(fd, content, undefined, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // ──────────────────────────────────────────────────────
@@ -140,6 +185,9 @@ tools.register(
   async (input, ctx) => {
     const command = String(input.command ?? '');
     const timeout = Number(input.timeout ?? 60000);
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000) {
+      return { success: false, output: 'timeout 必须是 1 到 60000 之间的整数' };
+    }
     try {
       const { stdout, stderr } = await execAsync(command, {
         cwd: ctx.cwd,
@@ -196,6 +244,15 @@ tools.register(
       const lines = content.split('\n');
       const start = Number(input.start ?? 0);
       const end = Number(input.end ?? lines.length);
+      if (
+        !Number.isSafeInteger(start)
+        || !Number.isSafeInteger(end)
+        || start < 0
+        || end < start
+        || end > lines.length
+      ) {
+        return { success: false, output: `start/end 必须是 0 到 ${lines.length} 之间且 start 不大于 end 的整数` };
+      }
       const slice = lines.slice(start, end).map((l, i) => `${start + i + 1}\t${l}`).join('\n');
       return {
         success: true,
@@ -233,7 +290,7 @@ tools.register(
       if (!existsSync(dir)) {
         mkdirSync(dir, { recursive: true });
       }
-      writeFileSync(p, content, 'utf-8');
+      writeWorkspaceFile(p, content);
       return {
         success: true,
         output: `Written ${content.length} bytes to ${p}`,
@@ -295,7 +352,7 @@ tools.register(
         next = original.slice(0, idx) + newString + original.slice(idx + oldString.length);
         count = 1;
       }
-      writeFileSync(p, next, 'utf-8');
+      writeWorkspaceFile(p, next);
       return {
         success: true,
         output: `Replaced ${count} occurrence(s) in ${p}`,
@@ -324,9 +381,16 @@ tools.register(
   },
   async (input, ctx) => {
     const pattern = String(input.pattern);
+    if (
+      isAbsolute(pattern)
+      || pattern.split(/[\\/]/).some((segment) => segment === '..')
+    ) {
+      return { success: false, output: 'glob 路径必须位于当前项目工作目录内' };
+    }
     try {
       const matches: string[] = [];
       for await (const m of globFn(pattern, { cwd: ctx.cwd })) {
+        resolveWorkspacePath(ctx.cwd, m);
         matches.push(m);
         if (matches.length >= 200) break;
       }
@@ -359,11 +423,19 @@ tools.register(
   },
   async (input, ctx) => {
     const pattern = String(input.pattern);
-    const basePath = String(input.path ?? '.');
+    const basePath = resolveWorkspacePath(ctx.cwd, input.path ?? '.');
     const include = input.include ? String(input.include) : undefined;
     try {
-      const { stdout } = await execAsync(
-        `grep -rn ${include ? `--include="${include}" ` : ''}"${pattern.replace(/"/g, '\\"')}" ${basePath} 2>/dev/null | head -100`,
+      const args = [
+        '-rn',
+        ...(include ? [`--include=${include}`] : []),
+        '--',
+        pattern,
+        basePath,
+      ];
+      const { stdout } = await execFileAsync(
+        'grep',
+        args,
         { cwd: ctx.cwd, maxBuffer: 1024 * 1024 },
       );
       return {
@@ -397,6 +469,9 @@ tools.register(
     if (!existsSync(p)) return { success: false, output: 'Directory not found' };
     const recursive = Boolean(input.recursive);
     const maxDepth = Number(input.maxDepth ?? 3);
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 0 || maxDepth > 20) {
+      return { success: false, output: 'maxDepth 必须是 0 到 20 之间的整数' };
+    }
     try {
       const lines: string[] = [];
       const walk = (dir: string, depth: number) => {
@@ -442,13 +517,16 @@ tools.register(
   async (input) => {
     const url = String(input.url);
     const maxLength = Number(input.maxLength ?? 5000);
+    if (!Number.isSafeInteger(maxLength) || maxLength < 1 || maxLength > 50_000) {
+      return { success: false, output: 'maxLength 必须是 1 到 50000 之间的整数' };
+    }
     try {
       // 球球 review C4: web_fetch 接受 user-supplied URL,必须 SSRF deny-list
       const res = await safeFetch(url, {
         headers: { 'User-Agent': 'Mozilla/5.0 AgentCompany/0.1' },
       }, { timeoutMs: 15000 });
       if (!res.ok) return { success: false, output: `HTTP ${res.status}` };
-      const text = await res.text();
+      const text = await readResponseText(res, 1024 * 1024);
       const stripped = text
         .replace(/<script[\s\S]*?<\/script>/gi, '')
         .replace(/<style[\s\S]*?<\/style>/gi, '')

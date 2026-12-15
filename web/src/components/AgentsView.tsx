@@ -1403,7 +1403,7 @@ function AgentEditor({ existing, mode, departments, llmProviders, onSave, onCanc
       avatar: t.emoji,
       description: t.description,
       executor: (t as any).executor ?? 'llm',
-      cliTool: (t as any).cliTool ?? (t as any).executor === 'cli' ? a.cliTool : undefined,
+      cliTool: (t as any).cliTool ?? ((t as any).executor === 'cli' ? a.cliTool : undefined),
       cliModel: undefined,
     });
     setShowTemplatePicker(false);

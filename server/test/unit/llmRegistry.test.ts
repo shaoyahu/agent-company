@@ -196,3 +196,27 @@ test('LLMRegistry — apiKey 为空 抛错(不静默通过)', () => {
     /apiKey 为空/,
   );
 });
+
+test('LLMRegistry — 拒绝非法 maxTokens 和 temperature', () => {
+  const r = new LLMRegistry();
+  assert.throws(
+    () => r.init([makeYamlCfg({ maxTokens: 0 })], []),
+    /maxTokens 必须是 1 到 1000000 之间的整数/,
+  );
+  assert.throws(
+    () => r.init([makeYamlCfg({ temperature: 2.1 })], []),
+    /temperature 必须是 0 到 2 之间的有限数字/,
+  );
+});
+
+test('LLMRegistry — 拒绝来自 YAML 和数据库的非法 endpoint', () => {
+  const registry = new LLMRegistry();
+  assert.throws(
+    () => registry.init([makeYamlCfg({ endpoint: 'not-a-url' })], []),
+    /endpoint 必须是合法的绝对 URL/,
+  );
+  assert.throws(
+    () => registry.init([], [makeDbProvider({ endpoint: 'ftp://example.com/model' })]),
+    /endpoint 仅支持 http 或 https URL/,
+  );
+});

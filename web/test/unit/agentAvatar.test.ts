@@ -120,7 +120,8 @@ test('renderAgentAvatar:fontSize 覆盖(emoji / 兜底字符分支)', () => {
 
 test('renderAgentAvatar:__proto__ / constructor 等原型链字段不崩', () => {
   for (const v of ['__proto__', 'constructor', 'hasOwnProperty', 'toString']) {
-    const el = renderAgentAvatar(v);
+    const el = renderAgentAvatar(v) as ReactElement;
     assert.ok(isValidElement(el), `${v} 应返 valid ReactElement`);
+    assert.equal(el.props.children, v, `${v} 必须作为普通字符头像渲染，不能从原型链解析为图标`);
   }
 });

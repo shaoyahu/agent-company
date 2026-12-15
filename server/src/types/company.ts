@@ -79,10 +79,7 @@ export interface WorkflowDefinition {
   id: string;
   name: string;
   description?: string;
-  stages: string[];
-  templates: Record<string, WorkflowTaskTemplate[]>;
   graph: import('../workflows/model.js').WorkflowGraph;
-  legacyCompatible: boolean;
   builtIn?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -96,6 +93,7 @@ export interface WorkflowNodeOutputInput {
   sourceName: string;
   outputText: string;
   outputFileRefs: string[];
+  outputArtifactIds: string[];
 }
 
 export type WorkflowNodeControlResult =
@@ -114,6 +112,7 @@ export interface WorkflowNodeOutput {
   outputText: string;
   outputTaskIds: string[];
   outputFileRefs: string[];
+  outputArtifactIds: string[];
   controlResult?: WorkflowNodeControlResult;
   error?: string;
   createdAt: number;
@@ -133,15 +132,6 @@ export interface WorkflowNodeRun {
   error?: string;
 }
 
-export interface SchedulerDecisionRecord {
-  runId: string;
-  nodeId: string;
-  providerId: string;
-  decision: 'approved' | 'rejected';
-  reason: string;
-  decidedAt: number;
-}
-
 export interface WorkflowRuntimeState {
   currentNodeId: string;
   currentIteration: number;
@@ -150,7 +140,6 @@ export interface WorkflowRuntimeState {
   loopContext?: import('../workflows/model.js').WorkflowConditionContext;
   nodeRuns: WorkflowNodeRun[];
   loopCounts: Record<string, number>;
-  schedulerDecisions: SchedulerDecisionRecord[];
 }
 
 /**
@@ -211,10 +200,14 @@ export interface Task {
 export interface Deliverable {
   id: string;
   projectId: string;
-  taskId: string;
-  type: 'prd' | 'design' | 'code' | 'test' | 'doc' | 'video' | 'audio' | 'image' | 'other';
+  taskId?: string;
+  executionRunId?: string;
+  workflowNodeOutputId?: string;
+  type: import('../execution/model.js').ArtifactType;
   path: string;
   mimeType?: string;
+  sizeBytes?: number;
+  sha256?: string;
   metadata: Record<string, unknown>;
   createdAt: number;
 }

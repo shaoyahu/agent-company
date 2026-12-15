@@ -9,6 +9,7 @@ import './components/ui/markdown.css';
 import './features/messages/messages.css';
 import './features/organization/organization.css';
 import './features/projects/project-board.css';
+import './features/execution/execution.css';
 import './features/settings/settings.css';
 import '@xyflow/react/dist/style.css';
 import './features/workflows/workflows.css';

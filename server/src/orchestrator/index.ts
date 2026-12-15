@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, resolve, join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { AgentRuntime, type AgentEvent } from '../agent/runtime.js';
+import {
+  AgentRuntime,
+  type AgentEvent,
+  type AgentRuntimeExecutionDependencies,
+  type AgentRuntimeOptions,
+} from '../agent/runtime.js';
+import { ExecutionAlreadyRunningError } from '../execution/executionService.js';
 import { ProjectRepo, TaskRepo, AgentStatusRepo, MessageRepo, DeliverableRepo } from '../store/repository.js';
 import { WorkflowNodeOutputRepo } from '../store/workflowNodeOutputs.js';
 import { getDB } from '../store/db.js';
@@ -23,7 +29,10 @@ import {
   STANDARD_WORKFLOW,
   generateTasksFromTemplates,
 } from './templates.js';
-import { validateWorkflowGraph } from '../workflows/graph.js';
+import {
+  getLoopFeedbackInputNodeIds,
+  validateWorkflowGraph,
+} from '../workflows/graph.js';
 import type {
   WorkflowConditionContext,
   WorkflowGraph,
@@ -43,6 +52,19 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+interface ArtifactSummaryBudget {
+  remainingArtifacts: number;
+  remainingChars: number;
+  seenIds: Set<string>;
+  hasOutput: boolean;
+}
+
+function artifactCount(value: unknown): string {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? String(value)
+    : '未知';
+}
+
 /**
  * Orchestrator 事件
  */
@@ -53,6 +75,12 @@ export interface OrchestratorEvents {
   onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
   onMessage?: (msg: import('../types/company.js').ChatMessage) => void;
 }
+
+export type TaskAuthorizerFactory = (context: {
+  project: Project;
+  task: Task;
+  agent: AgentConfig;
+}) => AgentRuntimeOptions['authorize'] | undefined;
 
 /**
  * Orchestrator - 调度器
@@ -85,6 +113,8 @@ export class Orchestrator {
     companyRoot: string,
     events: OrchestratorEvents = {},
     agentDecisionRunner?: AgentDecisionRunner,
+    private authorizerFactory?: TaskAuthorizerFactory,
+    managedExecution?: AgentRuntimeExecutionDependencies,
   ) {
     this.companyConfig = companyConfig;
     this.companyRoot = companyRoot;
@@ -94,7 +124,11 @@ export class Orchestrator {
         llmRegistry,
         getAgent: (id) => this.companyConfig.agents.find((agent) => agent.id === id),
       });
-    this.agentRuntime = new AgentRuntime(llmRegistry, companyRoot);
+    this.agentRuntime = new AgentRuntime(
+      llmRegistry,
+      companyRoot,
+      managedExecution,
+    );
     this.agentRuntime.subscribe((e) => this.events.onAgentEvent?.(e));
   }
 
@@ -116,6 +150,9 @@ export class Orchestrator {
   }
 
   private requireWorkflowAgent(agentId: string, label: string): void {
+    if (!agentId.trim()) {
+      throw new Error(`${label}未选择 Agent，且公司没有启用的 Agent 可作为默认值`);
+    }
     const agent = this.companyConfig.agents.find(item => item.id === agentId);
     if (!agent || agent.enabled === false) throw new Error(`${label}引用的 Agent “${agentId}”不存在或未启用`);
     const metadata = this.llmRegistry.list().find(item => item.id === agent.llm);
@@ -125,11 +162,31 @@ export class Orchestrator {
   }
 
   private applyDefaultWorkflowAgents(graph: WorkflowGraph): void {
-    const defaultAgent = this.companyConfig.agents.find((agent) => agent.enabled !== false);
+    const defaultAgent = this.companyConfig.agents.find((agent) => {
+      if (agent.enabled === false || !agent.llm) return false;
+      const metadata = this.llmRegistry.list().find((item) => item.id === agent.llm);
+      return Boolean(this.llmRegistry.get(agent.llm) && metadata?.enabled);
+    });
     if (!defaultAgent) return;
     for (const node of graph.nodes) {
       if (node.type === 'stage' && !node.agentId?.trim()) {
         node.agentId = defaultAgent.id;
+      }
+      if (
+        node.type === 'loop_end'
+        && node.exitCondition.type === 'llm_judgment'
+        && !node.exitCondition.agentId.trim()
+      ) {
+        node.exitCondition.agentId = defaultAgent.id;
+      }
+    }
+    for (const edge of graph.edges) {
+      if (
+        edge.type === 'condition'
+        && edge.condition.type === 'llm_judgment'
+        && !edge.condition.agentId.trim()
+      ) {
+        edge.condition.agentId = defaultAgent.id;
       }
     }
   }
@@ -264,6 +321,7 @@ export class Orchestrator {
         outputText: initialMessage,
         outputTaskIds: [],
         outputFileRefs: opts.initialInputFiles ?? [],
+        outputArtifactIds: [],
       });
     }
 
@@ -359,7 +417,11 @@ export class Orchestrator {
       inputSnapshot,
       createdAt: currentRun.startedAt,
     });
-    const contextPrompt = this.buildStageContextPrompt(inputSnapshot, node.prompt ?? '');
+    const contextPrompt = this.buildStageContextPrompt(
+      project.id,
+      inputSnapshot,
+      node.prompt ?? '',
+    );
     return expectedIds.map((taskId, index) => {
       if (!taskId) {
         throw new Error(
@@ -412,26 +474,38 @@ export class Orchestrator {
     node: Extract<WorkflowNode, { type: 'stage' }>,
     iteration: number,
   ): WorkflowNodeOutputInput[] {
-    return this.resolveNodeInputs(projectId, node.inputNodeIds ?? [], iteration);
+    return this.resolveNodeInputs(projectId, node, node.inputNodeIds ?? [], iteration);
   }
 
   private resolveNodeInputs(
     projectId: string,
+    targetNode: WorkflowNode,
     inputNodeIds: string[],
     iteration: number,
   ): WorkflowNodeOutputInput[] {
-    return inputNodeIds.map((sourceNodeId) => {
-      const output = this.nodeOutputRepo.findLatestCompleted(
-        projectId,
-        sourceNodeId,
-        iteration,
-      );
+    const project = this.projectRepo.get(projectId);
+    const graph = project ? this.workflowState(project)?.graph : null;
+    const feedbackNodeIds = graph
+      ? new Set(getLoopFeedbackInputNodeIds(graph, targetNode.id))
+      : new Set<string>();
+    return inputNodeIds.flatMap((sourceNodeId) => {
+      if (feedbackNodeIds.has(sourceNodeId) && iteration === 0) return [];
+      const isFeedback = feedbackNodeIds.has(sourceNodeId);
+      const sourceLoopEndIds = graph
+        ? new Set(getLoopFeedbackInputNodeIds(graph, sourceNodeId))
+        : new Set<string>();
+      const sharesLoop = [...feedbackNodeIds].some((loopEndId) => sourceLoopEndIds.has(loopEndId));
+      const sourceIteration = isFeedback ? iteration - 1 : iteration;
+      const output = isFeedback || sharesLoop
+        ? this.nodeOutputRepo.findLatestTerminal(projectId, sourceNodeId, sourceIteration)
+        : this.nodeOutputRepo.findLatestTerminalAnyIteration(projectId, sourceNodeId);
       if (!output) {
-        throw new Error(
-          iteration > 0
-            ? `节点“${sourceNodeId}”在当前第 ${iteration} 轮没有可用的成功输出`
-            : `节点“${sourceNodeId}”没有可用的成功输出`,
-        );
+        const label = isFeedback || sharesLoop
+          ? sourceIteration > 0
+            ? `节点“${sourceNodeId}”在第 ${sourceIteration} 轮没有可用的终态输出`
+            : `节点“${sourceNodeId}”没有可用的终态输出`
+          : `节点“${sourceNodeId}”没有可用的终态输出`;
+        throw new Error(label);
       }
       return {
         sourceNodeId,
@@ -439,6 +513,7 @@ export class Orchestrator {
         sourceName: this.workflowNodeLabel(projectId, sourceNodeId),
         outputText: output.outputText,
         outputFileRefs: [...output.outputFileRefs],
+        outputArtifactIds: [...output.outputArtifactIds],
       };
     });
   }
@@ -458,9 +533,11 @@ export class Orchestrator {
   }
 
   private buildStageContextPrompt(
+    projectId: string,
     inputs: WorkflowNodeOutputInput[],
     nodePrompt: string,
   ): string {
+    const artifactBudget = this.createArtifactSummaryBudget();
     const received = inputs.length === 0 ? '' : [
       '已接收的节点信息：',
       ...inputs.map((input) => [
@@ -469,6 +546,7 @@ export class Orchestrator {
         input.outputFileRefs.length > 0
           ? `关联产出：\n${input.outputFileRefs.join('\n')}`
           : '',
+        this.artifactSummaries(projectId, input.outputArtifactIds, artifactBudget),
       ].filter(Boolean).join('\n')),
     ].join('\n\n');
     return [received, nodePrompt.trim()].filter(Boolean).join('\n\n');
@@ -478,14 +556,85 @@ export class Orchestrator {
     outputText: string;
     outputTaskIds: string[];
     outputFileRefs: string[];
+    outputArtifactIds: string[];
   } {
+    const outputRefs = [...new Set(tasks.flatMap((task) => task.outputFiles))];
+    const outputArtifactIds = outputRefs
+      .filter((ref) => ref.startsWith('artifact:'))
+      .map((ref) => ref.slice('artifact:'.length))
+      .filter((id) => id.length > 0);
     return {
       outputText: tasks.map((task) => (
         `【${task.title}】\n${task.outputSummary || '（无文本输出）'}`
       )).join('\n\n'),
       outputTaskIds: tasks.map((task) => task.id),
-      outputFileRefs: [...new Set(tasks.flatMap((task) => task.outputFiles))],
+      outputFileRefs: outputRefs.filter((ref) => !ref.startsWith('artifact:')),
+      outputArtifactIds: [...new Set(outputArtifactIds)],
     };
+  }
+
+  private createArtifactSummaryBudget(): ArtifactSummaryBudget {
+    return {
+      remainingArtifacts: 8,
+      remainingChars: 4_000,
+      seenIds: new Set<string>(),
+      hasOutput: false,
+    };
+  }
+
+  private artifactSummaries(
+    projectId: string,
+    artifactIds: string[],
+    budget: ArtifactSummaryBudget = this.createArtifactSummaryBudget(),
+  ): string {
+    if (artifactIds.length === 0) return '';
+    const byId = new Map(
+      this.deliverableRepo
+        .listByProject(projectId)
+        .map((artifact) => [artifact.id, artifact]),
+    );
+    let summary = '';
+    for (const id of artifactIds) {
+      if (budget.remainingArtifacts <= 0 || budget.remainingChars <= 0) break;
+      if (budget.seenIds.has(id)) continue;
+      const artifact = byId.get(id);
+      if (!artifact) continue;
+      const path = artifact.path.slice(0, 300);
+      let block: string;
+      if (artifact.type === 'git_diff') {
+        block = [
+          '【代码变更】',
+          'Artifact: git_diff',
+          `ID: ${id}`,
+          `文件: ${path}`,
+          `摘要: 文件数: ${artifactCount(artifact.metadata.changedFileCount)}，新增: ${artifactCount(artifact.metadata.additions)}，删除: ${artifactCount(artifact.metadata.deletions)}`,
+        ].join('\n');
+      } else if (artifact.type === 'test_report') {
+        const failed = artifact.metadata.status === 'failed';
+        const failureSummary = typeof artifact.metadata.failureSummary === 'string'
+          && artifact.metadata.failureSummary.trim() !== ''
+          ? artifact.metadata.failureSummary.slice(0, 300)
+          : '未提供';
+        block = [
+          '【测试报告】',
+          'Artifact: test_report',
+          `ID: ${id}`,
+          `文件: ${path}`,
+          `状态: ${failed ? '失败' : '通过'}`,
+          ...(failed ? [`失败摘要: ${failureSummary}`] : []),
+        ].join('\n');
+      } else {
+        block = `【执行产物】\nArtifact: ${artifact.type}\nID: ${id}\n文件: ${path}`;
+      }
+      const chunk = `${budget.hasOutput ? '\n\n' : ''}${block}`
+        .slice(0, budget.remainingChars);
+      summary += chunk;
+      budget.remainingChars -= chunk.length;
+      budget.remainingArtifacts -= 1;
+      budget.seenIds.add(id);
+      budget.hasOutput = true;
+    }
+    return summary;
   }
 
   private createPassiveNodeOutput(
@@ -506,6 +655,7 @@ export class Orchestrator {
       iteration: run.iteration ?? runtime.currentIteration,
       inputSnapshot: this.resolveNodeInputs(
         projectId,
+        node,
         inputNodeIds,
         run.iteration ?? runtime.currentIteration,
       ),
@@ -529,6 +679,7 @@ export class Orchestrator {
       outputText,
       outputTaskIds: [],
       outputFileRefs: [],
+      outputArtifactIds: [],
       controlResult,
     });
   }
@@ -549,7 +700,6 @@ export class Orchestrator {
       || !Array.isArray((runtime as WorkflowRuntimeState).nodeRuns)
       || typeof (runtime as WorkflowRuntimeState).loopCounts !== 'object'
       || (runtime as WorkflowRuntimeState).loopCounts === null
-      || !Array.isArray((runtime as WorkflowRuntimeState).schedulerDecisions)
     ) {
       throw new Error(`项目“${project.id}”的工作流运行状态无效`);
     }
@@ -757,15 +907,27 @@ export class Orchestrator {
       runtime,
       {
         matches: async (condition) => {
+            const artifactBudget = this.createArtifactSummaryBudget();
           const result = await this.agentDecisionRunner.decide({
           agentId: condition.agentId ?? '',
           mode: node.type === 'loop_end' ? 'loop' : 'condition',
           prompt: condition.prompt,
-          receivedInputs: this.resolveNodeInputs(
-            project.id,
-            condition.inputNodeIds ?? [],
-            runtime.currentIteration,
-          ),
+            receivedInputs: this.resolveNodeInputs(
+              project.id,
+              node,
+              condition.inputNodeIds ?? [],
+              runtime.currentIteration,
+            ).map((input) => ({
+              ...input,
+              outputText: [
+                input.outputText,
+                  this.artifactSummaries(
+                    project.id,
+                    input.outputArtifactIds,
+                    artifactBudget,
+                  ),
+              ].filter(Boolean).join('\n\n'),
+            })),
           project: {
             id: project.id,
             title: project.title,
@@ -1071,7 +1233,10 @@ export class Orchestrator {
     const pendingTasks = phaseTasks.filter((task) => task.status === 'pending');
     if (pendingTasks.length > 0) {
       const task = pendingTasks[0]!;
-      await this.executeTask(task);
+      const signal = await this.executeTask(task);
+      if (signal instanceof ExecutionAlreadyRunningError) {
+        return this.projectRepo.get(projectId) ?? project;
+      }
       return this.afterTask(projectId, task);
     }
 
@@ -1091,26 +1256,44 @@ export class Orchestrator {
         if (!currentNode) {
           throw new Error(
             `流程图节点“${workflowState.runtime.currentNodeId}”不存在`,
-            );
-          }
+          );
+        }
         const currentRun = this.currentWorkflowNodeRun(workflowState.runtime);
+        const failedOutput = this.aggregateStageOutput(phaseTasks);
+        const failureReason = phaseTasks
+          .map((task) => task.error)
+          .filter((error): error is string => typeof error === 'string')
+          .join('\n') || '阶段任务执行失败';
         this.nodeOutputRepo.fail(
           projectId,
           currentRun.runId,
-          phaseTasks
-            .map((task) => task.error)
-            .filter((error): error is string => typeof error === 'string')
-            .join('\n') || '阶段任务执行失败',
+          {
+            error: failureReason,
+            ...failedOutput,
+          },
         );
         const transition = resolveNextNode(
           workflowState.graph,
           currentNode.id,
           {},
         );
+        const testReportIds = new Set(
+          this.deliverableRepo
+            .listByProject(projectId)
+            .filter((artifact) => artifact.type === 'test_report')
+            .map((artifact) => artifact.id),
+        );
+        const hasTestReport = failedOutput.outputArtifactIds.some(
+          (id) => testReportIds.has(id),
+        );
         if (
-          transition?.targetNode.type === 'condition'
-          || transition?.targetNode.type === 'loop_start'
-          || transition?.targetNode.type === 'loop_end'
+          transition
+          && (
+            transition.targetNode.type === 'condition'
+            || transition.targetNode.type === 'loop_start'
+            || transition.targetNode.type === 'loop_end'
+            || (transition.targetNode.type === 'stage' && hasTestReport)
+          )
         ) {
           return this.advanceWorkflow(
             project,
@@ -1321,7 +1504,7 @@ export class Orchestrator {
   }
 
   /** 跑一个任务 */
-  async executeTask(task: Task): Promise<void> {
+  async executeTask(task: Task): Promise<ExecutionAlreadyRunningError | void> {
     const agent = this.companyConfig.agents.find((a) => a.id === task.assignee);
     if (!agent) {
       this.log('error', `Agent not found: ${task.assignee}`);
@@ -1332,11 +1515,33 @@ export class Orchestrator {
     this.log('info', `▶️  执行任务 ${task.id} by ${agent.id}: ${task.title}`);
     // 球球 review 2026-08-16:thinking / autoApprove 从 project metadata 读,透传到 AgentRuntime
     const project = this.projectRepo.get(task.projectId);
-    const opts = {
+      const opts: AgentRuntimeOptions = {
       thinking: project?.metadata?.thinking !== false,  // 默认 true
       autoApprove: (project?.metadata?.autoApprove as 'always' | 'never' | 'prompt' | undefined) ?? 'always',
+        ...(project && this.authorizerFactory
+          ? {
+            authorize: this.authorizerFactory({ project, task, agent }),
+          }
+          : {}),
     };
-    const result = await this.agentRuntime.runTask(task, agent, projectDir, `project:${task.projectId}`, opts);
+    let result;
+    try {
+      result = await this.agentRuntime.runTask(
+        task,
+        agent,
+        projectDir,
+        `project:${task.projectId}`,
+        opts,
+      );
+    } catch (error) {
+      if (!(error instanceof ExecutionAlreadyRunningError)) throw error;
+      this.events.onTaskUpdate?.(this.taskRepo.get(task.id)!);
+      this.log(
+        'info',
+        `任务 ${task.id} 的运行 ${error.existingRunId} 正在进行中（${error.status}）`,
+      );
+      return error;
+    }
     this.events.onTaskUpdate?.(this.taskRepo.get(task.id)!);
     this.log(
       result.success ? 'info' : 'error',

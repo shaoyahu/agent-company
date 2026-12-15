@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
+import { buildCliEnvironment } from './cliEnvironment.js';
 import type {
   CliModelsParser,
   CliToolConfig,
@@ -137,7 +138,7 @@ export async function discoverCliModels(
   const result = await new Promise<CliModelsResult>((resolve) => {
     const args = tokenizeArgs(config.modelsCommand!);
     const child = spawn(config.command, args, {
-      env: { ...process.env, ...(config.env ?? {}) },
+      env: buildCliEnvironment(config.env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';

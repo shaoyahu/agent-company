@@ -7,17 +7,54 @@ export interface ProviderConfig {
   type: LLMProviderType;
   apiKey?: string;
   endpoint?: string;
-  /**
-   * 自定义 API path (e.g. "/chat/completions")。
-   * 留空 = 走 pi-ai 标准 (/chat/completions for openai / /v1/messages for anthropic)。
-   * 自定义值当前会被 pi-ai 忽略(SDK 强制 baseURL),见 pi-bridge.ts TODO。
-   */
-  path?: string;
   model: string;
   maxTokens?: number;
   temperature?: number;
   source?: 'db' | 'yaml' | 'env';
   enabled?: boolean;
+}
+
+export function validateProviderModelParameters(value: {
+  maxTokens?: unknown;
+  temperature?: unknown;
+}): string | undefined {
+  if (
+    value.maxTokens !== undefined
+    && (
+      typeof value.maxTokens !== 'number'
+      || !Number.isSafeInteger(value.maxTokens)
+      || value.maxTokens < 1
+      || value.maxTokens > 1_000_000
+    )
+  ) {
+    return 'maxTokens 必须是 1 到 1000000 之间的整数';
+  }
+  if (
+    value.temperature !== undefined
+    && (
+      typeof value.temperature !== 'number'
+      || !Number.isFinite(value.temperature)
+      || value.temperature < 0
+      || value.temperature > 2
+    )
+  ) {
+    return 'temperature 必须是 0 到 2 之间的有限数字';
+  }
+  return undefined;
+}
+
+export function validateProviderEndpoint(endpoint: unknown): string | undefined {
+  if (endpoint === undefined || endpoint === '') return undefined;
+  if (typeof endpoint !== 'string') return 'endpoint 必须是字符串';
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return 'endpoint 仅支持 http 或 https URL';
+    }
+  } catch {
+    return 'endpoint 必须是合法的绝对 URL';
+  }
+  return undefined;
 }
 
 /**
@@ -49,7 +86,6 @@ export class LLMRegistry {
         type: p.type,
         apiKey: p.apiKey,
         endpoint: p.endpoint,
-        path: p.path,
         model: p.model,
         maxTokens: p.maxTokens,
         temperature: p.temperature,
@@ -60,6 +96,10 @@ export class LLMRegistry {
   }
 
   private addWithSource(cfg: ProviderConfig): void {
+    const parameterError = validateProviderModelParameters(cfg);
+    if (parameterError) throw new Error(parameterError);
+    const endpointError = validateProviderEndpoint(cfg.endpoint);
+    if (endpointError) throw new Error(endpointError);
     if (cfg.enabled === false) {
       this.remove(cfg.id);
       console.log(`[registry] skip ${cfg.id} (disabled)`);

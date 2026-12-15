@@ -36,7 +36,6 @@ import {
 import {
   WorkflowInspector,
   type SelectedWorkflowElement,
-  type WorkflowProviderOption,
   type WorkflowAgentOption,
 } from './WorkflowInspector';
 import { WorkflowNodeCard } from './WorkflowNode';
@@ -53,9 +52,7 @@ const MAX_NODE_POSITION_SEARCH_ATTEMPTS = 10_000;
 
 interface WorkflowCanvasProps {
   graph: WorkflowGraph;
-  providers?: WorkflowProviderOption[];
   agents?: WorkflowAgentOption[];
-  providerLabel: (providerId: string, providers?: WorkflowProviderOption[]) => string;
   errors: string[];
   onChange: (graph: WorkflowGraph) => void;
   onError: (message: string) => void;
@@ -288,9 +285,7 @@ export function handleWorkflowConnection(
 
 export function WorkflowCanvas({
   graph,
-  providers,
   agents,
-  providerLabel,
   errors,
   onChange,
   onError,
@@ -557,9 +552,7 @@ export function WorkflowCanvas({
         <WorkflowInspector
           graph={graph}
           selectedElement={selectedElement}
-          providers={providers}
-            agents={agents}
-          providerLabel={providerLabel}
+          agents={agents}
           onChange={updateGraph}
           onClose={() => setSelectedElement(null)}
           onDelete={deleteElement}

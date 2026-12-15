@@ -6,7 +6,9 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  ArrowLeft,
   Copy,
+  FilePlus2,
   Loader2,
   Maximize2,
   Plus,
@@ -28,13 +30,11 @@ import {
 } from '../../features/workflows/workflowModel';
 import {
   createWorkflowSettingsController,
-  workflowProviderLabel,
   type WorkflowOperationResult,
   type WorkflowSettingsController,
 } from '../../features/workflows/workflowSettingsController';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
-import { Select } from '../ui/Select';
 import { useToast } from '../ui/Toast';
 import { useConfirm } from '../ui/useConfirm';
 
@@ -42,15 +42,13 @@ function createController(): WorkflowSettingsController {
   return createWorkflowSettingsController({
     now: Date.now,
     load: async () => {
-        const [workflowData, providerData, agentData] = await Promise.all([
+      const [workflowData, agentData] = await Promise.all([
         api.workflows(),
-        api.providers(),
-          api.agents(),
+        api.agents(),
       ]);
       return {
         workflows: workflowData.workflows,
-        providers: providerData.providers,
-          agents: agentData.active.map(agent => ({
+        agents: agentData.active.map(agent => ({
             id: agent.id,
             name: agent.name ?? agent.id,
             role: agent.role,
@@ -68,8 +66,9 @@ function createController(): WorkflowSettingsController {
 export function WorkflowSettings() {
   const toast = useToast();
   const { confirm, dialog: confirmDialog } = useConfirm();
+  const [view, setView] = useState<'list' | 'editor'>('list');
   const [editorOpen, setEditorOpen] = useState(false);
-  const controllerRef = useRef<WorkflowSettingsController>();
+  const controllerRef = useRef<WorkflowSettingsController | null>(null);
   if (!controllerRef.current) controllerRef.current = createController();
   const controller = controllerRef.current;
   const state = useSyncExternalStore(
@@ -79,9 +78,7 @@ export function WorkflowSettings() {
   );
   const {
     workflows,
-    providers,
-      agents,
-    selectedId,
+    agents,
     draft,
     validationErrors,
     loading,
@@ -113,9 +110,28 @@ export function WorkflowSettings() {
     });
   }, [controller]);
 
-  const selectOrCreateWorkflow = (id: string): void => {
-    const result = controller.selectOrCreateWorkflow(id);
-    if (result && !result.ok) showResult(result);
+  const editWorkflow = (id: string): void => {
+    const result = controller.selectWorkflow(id);
+    if (!result.ok) {
+      showResult(result);
+      return;
+    }
+    setView('editor');
+  };
+
+  const createWorkflow = (): void => {
+    controller.createWorkflow();
+    setView('editor');
+  };
+
+  const copyWorkflow = (id: string): void => {
+    const result = controller.selectWorkflow(id);
+    if (!result.ok) {
+      showResult(result);
+      return;
+    }
+    controller.copyWorkflow();
+    setView('editor');
   };
 
   const layoutGraph = async (): Promise<void> => {
@@ -126,23 +142,27 @@ export function WorkflowSettings() {
     showResult(await controller.save());
   };
 
-  const deleteWorkflow = async (): Promise<void> => {
-    if (!persistedDraft) {
-      showResult({ ok: false, title: '当前流程尚未保存' }, 'warn');
-      return;
-    }
-    if (persistedDraft.builtIn) {
-      showResult({ ok: false, title: '内置流程不能删除' }, 'warn');
+  const deleteWorkflow = async (id: string): Promise<void> => {
+    const workflow = workflows.find(candidate => candidate.id === id);
+    if (!workflow) {
+      showResult({ ok: false, title: '流程不存在', description: id }, 'warn');
       return;
     }
     const accepted = await confirm({
       title: '删除公司流程',
-      message: `确定删除“${persistedDraft.name}”吗？`,
+      message: `确定删除“${workflow.name}”吗？`,
       confirmText: '删除',
       danger: true,
     });
     if (!accepted) return;
-    showResult(await controller.deleteCurrent());
+    const selection = controller.selectWorkflow(id);
+    if (!selection.ok) {
+      showResult(selection);
+      return;
+    }
+    const result = await controller.deleteCurrent();
+    showResult(result);
+    if (result.ok) setView('list');
   };
 
   if (loading) {
@@ -154,24 +174,97 @@ export function WorkflowSettings() {
     );
   }
 
+  if (view === 'list') {
+    return (
+      <div className="workflow-settings">
+        <div className="workflow-list-header">
+          <div>
+            <div className="workflow-list-header__eyebrow">公司设置</div>
+            <h2>公司流程</h2>
+            <p>选择一个流程进行编排，内置流程编辑后会自动创建副本。</p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            icon={<FilePlus2 size={14} />}
+            onClick={createWorkflow}
+          >
+            新建流程
+          </Button>
+        </div>
+
+        <div className="workflow-settings__list" aria-label="公司流程列表">
+          {workflows.length === 0 ? (
+            <div className="workflow-settings__empty">
+              <strong>暂无流程</strong>
+              <span>新建流程后即可开始配置任务编排。</span>
+            </div>
+          ) : workflows.map(workflow => (
+            <article
+              className="workflow-list-row"
+              key={workflow.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => editWorkflow(workflow.id)}
+              onKeyDown={event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  editWorkflow(workflow.id);
+                }
+              }}
+            >
+              <div className="workflow-list-row__main">
+                <div className="workflow-list-row__heading">
+                  <strong>{workflow.name}</strong>
+                  {workflow.builtIn && <span>内置</span>}
+                </div>
+                <p>{workflow.description?.trim() || '暂无说明'}</p>
+              </div>
+              <div className="workflow-list-row__meta">
+                <span>{workflow.graph.nodes.length} 个节点</span>
+                <code>{workflow.id}</code>
+              </div>
+              <div className="workflow-list-row__actions" onClick={event => event.stopPropagation()}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`复制${workflow.name}`}
+                  title="复制流程"
+                  icon={<Copy size={14} />}
+                  onClick={() => copyWorkflow(workflow.id)}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`删除${workflow.name}`}
+                  title="删除流程"
+                  icon={<Trash2 size={14} />}
+                  onClick={() => void deleteWorkflow(workflow.id)}
+                />
+              </div>
+            </article>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="workflow-settings">
       <div className="workflow-commandbar">
         <div className="workflow-commandbar__identity">
-          <div className="workflow-commandbar__title">公司流程</div>
-          <div className="workflow-commandbar__select">
-            <Select
-              aria-label="选择流程"
-              value={selectedId}
-              placeholder="新建流程"
-              size="sm"
-              options={workflows.map(workflow => ({
-                value: workflow.id,
-                label: `${workflow.name}${workflow.builtIn ? ' · 内置' : ''}`,
-              }))}
-              onChange={selectOrCreateWorkflow}
-            />
-          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            icon={<ArrowLeft size={14} />}
+            onClick={() => setView('list')}
+          >
+            返回流程列表
+          </Button>
           <div className="workflow-commandbar__field">
             <Input
               aria-label="流程名称"
@@ -272,8 +365,8 @@ export function WorkflowSettings() {
             size="sm"
             variant="danger"
             icon={<Trash2 size={13} />}
-            disabled={!persistedDraft || !!persistedDraft.builtIn}
-            onClick={() => void deleteWorkflow()}
+            disabled={!persistedDraft}
+            onClick={() => void deleteWorkflow(draft.id)}
           >
             删除
           </Button>
@@ -282,9 +375,7 @@ export function WorkflowSettings() {
 
       <WorkflowCanvas
         graph={draft.graph}
-        providers={providers}
-          agents={agents}
-        providerLabel={workflowProviderLabel}
+        agents={agents}
         errors={validationErrors}
         onChange={controller.updateGraph}
         onError={message => toast.push({
@@ -297,9 +388,7 @@ export function WorkflowSettings() {
         open={editorOpen}
         name={draft.name}
         graph={draft.graph}
-        providers={providers}
-          agents={agents}
-        providerLabel={workflowProviderLabel}
+        agents={agents}
         errors={validationErrors}
         canUndo={canUndo}
         canRedo={canRedo}

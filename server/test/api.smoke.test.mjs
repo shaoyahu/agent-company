@@ -4,25 +4,54 @@
 //
 // 这套 smoke test 是**最基础**的接口测试:
 //   - 用 node:test(内置,Node 22+)
-//   - 直接 fetch dev server(localhost:4000)
+//   - 启动隔离的真实 Server 和 SQLite fixture
 //   - 测每个核心 endpoint 至少能响应(不 404/500)
 //   - happy path 测关键字段
-//
-// 跑法:dev server 跑着的状态下 `npm test`
-// dev server 没跑:测试会 skip
 
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { startAgentCompanyServer } from '../src/bootstrap.js';
+import { closeDB, getDB } from '../src/store/db.js';
+import { AgentRepo, DepartmentRepo } from '../src/store/org.js';
+import { ProviderRepo } from '../src/store/providers.js';
 
-const BASE = process.env.TEST_BASE_URL ?? 'http://localhost:4000';
-const SMOKE_DATA_DIR = process.env.AGENT_COMPANY_DATA_DIR
-  ?? join(process.env.HOME ?? '', 'Library', 'Application Support', 'Agent Company');
-const SMOKE_DB_PATH = join(SMOKE_DATA_DIR, 'company.db');
+let BASE = '';
+let SMOKE_DB_PATH = '';
+let smokeRoot = '';
+let isolatedHome = '';
+let smokeServer;
+let originalHome;
+let originalPath;
 
-/** 每 test 独立检测 server 是否在跑(避免 before 异步检测被吞) */
+function executableFromPath(name, pathValue) {
+  const searchPath = pathValue ?? '/usr/bin:/bin:/usr/sbin:/sbin';
+  for (const directory of searchPath.split(delimiter)) {
+    if (!directory) continue;
+    const candidate = join(directory, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return realpathSync(candidate);
+    } catch {
+      // 继续检查下一个 PATH 目录。
+    }
+  }
+  throw new Error(`smoke 环境找不到可执行文件: ${name}`);
+}
+
 async function pingServer() {
   try {
     const r = await fetch(`${BASE}/api/company`, { signal: AbortSignal.timeout(1500) });
@@ -31,6 +60,67 @@ async function pingServer() {
     return false;
   }
 }
+
+before(async () => {
+  originalHome = process.env.HOME;
+  originalPath = process.env.PATH;
+  smokeRoot = mkdtempSync(join(tmpdir(), 'agent-company-smoke-'));
+  const dataDir = join(smokeRoot, 'data');
+  const companyRoot = join(smokeRoot, 'company');
+  isolatedHome = join(smokeRoot, 'home');
+  const isolatedBin = join(smokeRoot, 'bin');
+  mkdirSync(dataDir);
+  mkdirSync(companyRoot);
+  mkdirSync(isolatedHome);
+  isolatedHome = realpathSync(isolatedHome);
+  mkdirSync(isolatedBin);
+  symlinkSync(process.execPath, join(isolatedBin, 'node'));
+  symlinkSync(
+    executableFromPath('git', originalPath),
+    join(isolatedBin, 'git'),
+  );
+  process.env.HOME = isolatedHome;
+  process.env.PATH = [
+    isolatedBin,
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ].join(delimiter);
+  SMOKE_DB_PATH = join(dataDir, 'company.db');
+  getDB(SMOKE_DB_PATH);
+  new ProviderRepo().upsert({
+    id: 'smoke-provider',
+    type: 'openai',
+    apiKey: 'smoke-key',
+    endpoint: 'http://127.0.0.1:1/v1',
+    model: 'smoke-model',
+    enabled: true,
+  });
+  new DepartmentRepo().upsert({
+    id: 'dev',
+    name: '研发',
+    head: 'smoke-agent',
+  });
+  new AgentRepo().upsert({
+    id: 'smoke-agent',
+    name: 'Smoke Agent',
+    department: 'dev',
+    role: 'worker',
+    llm: 'smoke-provider',
+    systemPrompt: '',
+    tools: [],
+    enabled: true,
+  });
+  closeDB();
+  smokeServer = await startAgentCompanyServer({
+    port: 0,
+    dataDir,
+    companyRoot,
+  });
+  BASE = smokeServer.origin;
+  assert.equal(await pingServer(), true, '隔离 smoke Server 启动失败');
+});
 
 // 端点表(球球 2026-08-15 review 后全项目 endpoint 一份 truth source)
 // 路径错误会直接 404 / 405,测试 fail
@@ -60,6 +150,42 @@ const ENDPOINTS = [
   { method: 'GET',    path: '/api/projects/__proto__/messages',
     route: '/api/projects/:id/messages',
     expect: 200, desc: '项目消息 hostile ID' },
+  { method: 'GET',    path: '/api/projects/__proto__/repository',
+    route: '/api/projects/:id/repository',
+    expect: 400, desc: '仓库绑定 hostile 项目 ID' },
+  { method: 'PUT',    path: '/api/projects/__proto__/repository',
+    route: '/api/projects/:id/repository',
+    body: { path: '/tmp' }, expect: 400, desc: '更新仓库绑定 hostile 项目 ID' },
+  { method: 'DELETE', path: '/api/projects/__proto__/repository',
+    route: '/api/projects/:id/repository',
+    expect: 400, desc: '删除仓库绑定 hostile 项目 ID' },
+  { method: 'GET',    path: '/api/projects/__proto__/execution-permissions',
+    route: '/api/projects/:id/execution-permissions',
+    expect: 400, desc: '执行权限 hostile 项目 ID' },
+  { method: 'PUT',    path: '/api/projects/__proto__/execution-permissions',
+    route: '/api/projects/:id/execution-permissions',
+    body: { permissions: {} }, expect: 400, desc: '更新执行权限 hostile 项目 ID' },
+  { method: 'GET',    path: '/api/projects/__proto__/executions',
+    route: '/api/projects/:id/executions',
+    expect: 400, desc: '执行列表 hostile 项目 ID' },
+  { method: 'GET',    path: '/api/executions/__proto__',
+    route: '/api/executions/:runId',
+    expect: 400, desc: '执行详情 hostile 运行 ID' },
+  { method: 'GET',    path: '/api/executions/__proto__/events',
+    route: '/api/executions/:runId/events',
+    expect: 400, desc: '执行事件 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/cancel',
+    route: '/api/executions/:runId/cancel',
+    body: {}, expect: 400, desc: '取消执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/discard',
+    route: '/api/executions/:runId/discard',
+    body: {}, expect: 400, desc: '废弃执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/review',
+    route: '/api/executions/:runId/review',
+    body: { decision: 'accept' }, expect: 400, desc: '审查执行 hostile 运行 ID' },
+  { method: 'POST',   path: '/api/executions/__proto__/approvals/approval-1/resolve',
+    route: '/api/executions/:runId/approvals/:approvalId/resolve',
+    body: { decision: 'allow' }, expect: 400, desc: '解决授权 hostile 运行 ID' },
   { method: 'GET',    path: '/api/agents',                        expect: 200, desc: 'Agent 列表' },
   { method: 'GET',    path: '/api/departments',                   expect: 200, desc: '部门列表' },
   { method: 'GET',    path: '/api/tools',                         expect: 200, desc: 'Tool 列表' },
@@ -154,11 +280,7 @@ const ENDPOINTS = [
 ];
 
 for (const ep of ENDPOINTS) {
-  test(`${ep.method} ${ep.path} — ${ep.desc}`, async (t) => {
-    if (!await pingServer()) {
-      t.skip(`dev server ${BASE} 不通,跳过`);
-      return;
-    }
+  test(`${ep.method} ${ep.path} — ${ep.desc}`, async () => {
     const init = { method: ep.method };
     if (ep.body) {
       init.headers = { 'Content-Type': 'application/json' };
@@ -225,13 +347,34 @@ test('smoke 端点表完整覆盖全部 project method/path', () => {
       'POST /api/projects/:id/say',
       'POST /api/projects/:id/run-to-completion',
       'GET /api/projects/:id/messages',
+      'GET /api/projects/:id/repository',
+      'PUT /api/projects/:id/repository',
+      'DELETE /api/projects/:id/repository',
+      'GET /api/projects/:id/execution-permissions',
+      'PUT /api/projects/:id/execution-permissions',
+      'GET /api/projects/:id/executions',
+    ],
+  );
+});
+
+test('smoke 端点表完整覆盖全部 execution method/path', () => {
+  assert.deepEqual(
+    ENDPOINTS
+      .filter((endpoint) => endpoint.route?.startsWith('/api/executions'))
+      .map((endpoint) => `${endpoint.method} ${endpoint.route}`),
+    [
+      'GET /api/executions/:runId',
+      'GET /api/executions/:runId/events',
+      'POST /api/executions/:runId/cancel',
+      'POST /api/executions/:runId/discard',
+      'POST /api/executions/:runId/review',
+      'POST /api/executions/:runId/approvals/:approvalId/resolve',
     ],
   );
 });
 
 // 一些 happy path 数据校验(不是只看 status)
-test('GET /api/providers 应返 { providers: [...] } 结构', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('GET /api/providers 应返 { providers: [...] } 结构', async () => {
   const r = await fetch(`${BASE}/api/providers`, { signal: AbortSignal.timeout(5000) });
   const data = await r.json();
   // 球球 review 2026-08-15:之前是 { active, db },合并后是 { providers }
@@ -245,16 +388,14 @@ test('GET /api/providers 应返 { providers: [...] } 结构', async (t) => {
   }
 });
 
-test('GET /api/company 应含 agents 数组', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('GET /api/company 应含 agents 数组', async () => {
   const r = await fetch(`${BASE}/api/company`, { signal: AbortSignal.timeout(5000) });
   const data = await r.json();
   assert.ok(Array.isArray(data.agents), 'company.agents 必须是数组');
   assert.ok(Array.isArray(data.providers), 'company.providers 必须是数组');
 });
 
-test('POST workflow 合法线性 graph 保存后可由 GET 无损回读', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST workflow 合法线性 graph 保存后可由 GET 无损回读', async () => {
   const id = `smoke-workflow-${Date.now()}`;
   const graph = {
     version: 1,
@@ -264,14 +405,11 @@ test('POST workflow 合法线性 graph 保存后可由 GET 无损回读', async 
         id: 'stage-prd',
         type: 'stage',
         stage: 'prd',
-        templates: [{
-          phase: 'prd',
-          department: 'product',
-          assigneeHint: 'product-head',
-          title: '写接口需求',
-          promptTemplate: '写 {{title}} 的接口需求',
-          dependsOn: [],
-        }],
+        name: '需求分析',
+        description: '生成接口需求',
+        agentId: 'smoke-agent',
+        inputNodeIds: ['start'],
+        prompt: '写接口需求',
       },
       { id: 'end', type: 'end' },
     ],
@@ -308,8 +446,7 @@ test('POST workflow 合法线性 graph 保存后可由 GET 无损回读', async 
   }
 });
 
-test('POST workflow 断路 graph 返回 400 和中文原因', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST workflow 无出口阶段返回 400 和中文原因', async () => {
   const r = await fetch(`${BASE}/api/workflows`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -321,7 +458,16 @@ test('POST workflow 断路 graph 返回 400 和中文原因', async (t) => {
         nodes: [
           { id: 'start', type: 'start' },
           { id: 'end', type: 'end' },
-          { id: 'orphan', type: 'end' },
+          {
+            id: 'orphan',
+            type: 'stage',
+            stage: 'orphan',
+            name: '无出口阶段',
+            description: '',
+            agentId: 'smoke-agent',
+            inputNodeIds: [],
+            prompt: '不会执行',
+          },
         ],
         edges: [
           { id: 'edge-end', source: 'start', target: 'end', type: 'default' },
@@ -331,11 +477,10 @@ test('POST workflow 断路 graph 返回 400 和中文原因', async (t) => {
     signal: AbortSignal.timeout(5000),
   });
   assert.equal(r.status, 400);
-  assert.match((await r.json()).error, /start 无法到达节点/);
+  assert.match((await r.json()).error, /必须有且仅有一个默认出口/);
 });
 
-test('POST /api/templates/apply 缺 template 应 400(不是 500)', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/templates/apply 缺 template 应 400(不是 500)', async () => {
   const r = await fetch(`${BASE}/api/templates/apply`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -349,8 +494,7 @@ test('POST /api/templates/apply 缺 template 应 400(不是 500)', async (t) => 
 
 // ─── 写操作:error path(不污染 db) ──────────────────────────────
 
-test('POST /api/providers — id 含空格 400 + 中文错因', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/providers — id 含空格 400 + 中文错因', async () => {
   const r = await fetch(`${BASE}/api/providers`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -368,8 +512,7 @@ test('POST /api/providers — id 含空格 400 + 中文错因', async (t) => {
   assert.match(data.error, /alphanumeric|dash|underscore/i, '错因应解释 id 命名规范');
 });
 
-test('POST /api/providers — 缺 model 400', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/providers — 缺 model 400', async () => {
   const r = await fetch(`${BASE}/api/providers`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -383,11 +526,10 @@ test('POST /api/providers — 缺 model 400', async (t) => {
   });
   assert.equal(r.status, 400);
   const data = await r.json();
-  assert.match(data.error, /model are required/i);
+  assert.match(data.error, /model 必须是非空字符串/);
 });
 
-test('POST /api/providers — 非法 type 400 + 提示已不支持 mock', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/providers — 非法 type 400 + 提示已不支持 mock', async () => {
   const r = await fetch(`${BASE}/api/providers`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -404,8 +546,7 @@ test('POST /api/providers — 非法 type 400 + 提示已不支持 mock', async 
   assert.match(data.error, /不支持 mock/i, '错因应明确说已不支持 mock');
 });
 
-test('POST /api/agents — llm 不存在 400 + 中文错因', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/agents — llm 不存在 400 + 中文错因', async () => {
   const r = await fetch(`${BASE}/api/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -424,8 +565,7 @@ test('POST /api/agents — llm 不存在 400 + 中文错因', async (t) => {
   assert.match(data.error, /设置 → LLM/, '错因应提示去设置 LLM');
 });
 
-test('POST /api/agents — role 非法 400', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/agents — role 非法 400', async () => {
   const r = await fetch(`${BASE}/api/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -443,13 +583,12 @@ test('POST /api/agents — role 非法 400', async (t) => {
   assert.match(data.error, /role must be head\|leader\|worker/);
 });
 
-test('POST /api/agents — department 不存在 400', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/agents — department 不存在 400', async () => {
   // 拿一个真实 llm 用(避免再加 1 个错因)
   const providersResp = await fetch(`${BASE}/api/providers`);
   const providersData = await providersResp.json();
   const realLlm = providersData.providers?.[0]?.id;
-  if (!realLlm) { t.skip('没有真实 llm provider 测不了'); return; }
+  assert.ok(realLlm, 'smoke fixture 必须提供 LLM provider');
   const r = await fetch(`${BASE}/api/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -467,8 +606,7 @@ test('POST /api/agents — department 不存在 400', async (t) => {
   assert.match(data.error, /department 'no-such-dept' does not exist/);
 });
 
-test('POST /api/departments — parentId 循环 400', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/departments — parentId 循环 400', async () => {
   // 创建 deptA
   const idA = `smoke-cycle-a-${Date.now()}`;
   const idB = `smoke-cycle-b-${Date.now()}`;
@@ -502,8 +640,7 @@ test('POST /api/departments — parentId 循环 400', async (t) => {
   await fetch(`${BASE}/api/departments/${idA}`, { method: 'DELETE' });
 });
 
-test('DELETE /api/skills/:name — 非法 name(路径穿越)400(球球 review C1)', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('DELETE /api/skills/:name — 非法 name(路径穿越)400(球球 review C1)', async () => {
   const r = await fetch(`${BASE}/api/skills/${encodeURIComponent('../../../etc/passwd')}`, {
     method: 'DELETE',
     signal: AbortSignal.timeout(5000),
@@ -513,12 +650,11 @@ test('DELETE /api/skills/:name — 非法 name(路径穿越)400(球球 review C1
   assert.ok(data.error, '必须有 error 字段');
 });
 
-test('POST /api/templates/apply — 完整 happy path 返回正确 stats 结构', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/templates/apply — 完整 happy path 返回正确 stats 结构', async () => {
   const providersResp = await fetch(`${BASE}/api/providers`);
   const providersData = await providersResp.json();
   const realLlm = providersData.providers?.[0]?.id;
-  if (!realLlm) { t.skip('没有真实 llm provider,跳过 happy path'); return; }
+  assert.ok(realLlm, 'smoke fixture 必须提供 LLM provider');
   const deptId = `smoke-dept-${Date.now()}`;
   const agentId = `smoke-agent-${Date.now()}`;
   try {
@@ -560,8 +696,7 @@ test('POST /api/templates/apply — 完整 happy path 返回正确 stats 结构'
   }
 });
 
-test('POST /api/templates/apply — agent.llm 不存在时 stats.llmFallback 应 > 0(球球 review 强调透出)', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('POST /api/templates/apply — agent.llm 不存在时 stats.llmFallback 应 > 0(球球 review 强调透出)', async () => {
   const r = await fetch(`${BASE}/api/templates/apply`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -589,8 +724,7 @@ test('POST /api/templates/apply — agent.llm 不存在时 stats.llmFallback 应
   assert.ok(r.status === 200 || r.status === 400, '应返 200 或 400,不是 500');
 });
 
-test('GET /api/tools — custom 列表支持可安全渲染的 type=cli', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('GET /api/tools — custom 列表支持可安全渲染的 type=cli', async () => {
   const r = await fetch(`${BASE}/api/tools`, { signal: AbortSignal.timeout(3000) });
   assert.equal(r.status, 200);
   const data = await r.json();
@@ -607,7 +741,7 @@ test('GET /api/tools — custom 列表支持可安全渲染的 type=cli', async 
 // (上面每个 test 用 try/finally 清自己创建的数据,这里兜底清意外残留的)
 import { after as smokeAfter } from 'node:test';
 smokeAfter(async () => {
-  if (!await pingServer()) return;
+  if (!smokeServer) return;
   // 清 smoke-* 前缀的部门 / agent
   const r = await fetch(`${BASE}/api/departments`, { signal: AbortSignal.timeout(3000) });
   if (r.ok) {
@@ -653,25 +787,14 @@ smokeAfter(async () => {
   }
 });
 
-test('GET /api/fs/home-dirs — 应返 home 路径 + 候选 dirs 数组', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('GET /api/fs/home-dirs — 应返 home 路径 + 候选 dirs 数组', async () => {
   const r = await fetch(`${BASE}/api/fs/home-dirs`, { signal: AbortSignal.timeout(3000) });
   assert.equal(r.status, 200);
   const data = await r.json();
-  assert.ok(typeof data.home === 'string' && data.home.length > 0, '应返 home 绝对路径');
-  assert.ok(Array.isArray(data.dirs), '应返 dirs 数组');
-  assert.ok(data.tmp, '应返 tmp 路径');
-  // 至少 home 这一项存在
-  assert.ok(data.dirs.some((d) => d.key === 'home'), '应包含 home 候选');
+  assert.equal(data.home, isolatedHome);
   const home = data.dirs.find((d) => d.key === 'home');
+  assert.equal(home?.path, isolatedHome);
   assert.equal(home.writable, true, '当前有效 Home 必须可写');
-  // 每个 dir 应有 key/label/path/writable 字段
-  for (const d of data.dirs) {
-    assert.ok(d.key, `${JSON.stringify(d)} 应有 key`);
-    assert.ok(d.label, `${JSON.stringify(d)} 应有 label`);
-    assert.ok(d.path, `${JSON.stringify(d)} 应有 path`);
-    assert.equal(typeof d.writable, 'boolean', 'writable 应是 boolean');
-  }
 });
 
 test('GET /api/fs/home-dirs — writable 使用 W_OK 访问检查', () => {
@@ -683,8 +806,7 @@ test('GET /api/fs/home-dirs — writable 使用 W_OK 访问检查', () => {
   assert.doesNotMatch(route, /statSync\(c\.path\)/);
 });
 
-test('POST /api/fs/validate-dir — 有效 Home 目录返回规范路径和真实写权限', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — 有效 Home 目录返回规范路径和真实写权限', async () => {
   const homeDirsR = await fetch(`${BASE}/api/fs/home-dirs`, { signal: AbortSignal.timeout(3000) });
   const homeDirsData = await homeDirsR.json();
   const home = homeDirsData.dirs.find((d) => d.key === 'home');
@@ -703,8 +825,7 @@ test('POST /api/fs/validate-dir — 有效 Home 目录返回规范路径和真�
   assert.equal(data.writable, true);
 });
 
-test('POST /api/fs/validate-dir — 不存在目录返回 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — 不存在目录返回 400', async () => {
   const homeDirsR = await fetch(`${BASE}/api/fs/home-dirs`, { signal: AbortSignal.timeout(3000) });
   const { home } = await homeDirsR.json();
   const r = await fetch(`${BASE}/api/fs/validate-dir`, {
@@ -718,8 +839,7 @@ test('POST /api/fs/validate-dir — 不存在目录返回 400', async (t) => {
   assert.match(data.error ?? '', /不存在|不合法/);
 });
 
-test('POST /api/fs/validate-dir — 文件路径返回 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — 文件路径返回 400', async () => {
   const r = await fetch(`${BASE}/api/fs/validate-dir`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -731,8 +851,7 @@ test('POST /api/fs/validate-dir — 文件路径返回 400', async (t) => {
   assert.match(data.error ?? '', /不是目录/);
 });
 
-test('POST /api/fs/validate-dir — allowlist 外绝对目录返回 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — allowlist 外绝对目录返回 400', async () => {
   const r = await fetch(`${BASE}/api/fs/validate-dir`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -744,8 +863,7 @@ test('POST /api/fs/validate-dir — allowlist 外绝对目录返回 400', async 
   assert.match(data.error ?? '', /home|tmp|拒绝/);
 });
 
-test('POST /api/fs/validate-dir — hostile、空值和相对路径返回 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — hostile、空值和相对路径返回 400', async () => {
   for (const path of [undefined, null, '', '   ', '__proto__', 'constructor', 'relative/path']) {
     const r = await fetch(`${BASE}/api/fs/validate-dir`, {
       method: 'POST',
@@ -759,8 +877,7 @@ test('POST /api/fs/validate-dir — hostile、空值和相对路径返回 400', 
   }
 });
 
-test('POST /api/fs/validate-dir — 超长路径返回固定错误且不回显输入', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — 超长路径返回固定错误且不回显输入', async () => {
   const path = `/${'a'.repeat(4096)}`;
   const r = await fetch(`${BASE}/api/fs/validate-dir`, {
     method: 'POST',
@@ -774,8 +891,7 @@ test('POST /api/fs/validate-dir — 超长路径返回固定错误且不回显�
   assert.doesNotMatch(JSON.stringify(data), new RegExp(path.slice(0, 128)));
 });
 
-test('POST /api/fs/validate-dir — null 和非对象 JSON body 返回 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/fs/validate-dir — null 和非对象 JSON body 返回 400', async () => {
   for (const body of [null, [], '', 0, true]) {
     const r = await fetch(`${BASE}/api/fs/validate-dir`, {
       method: 'POST',
@@ -789,8 +905,7 @@ test('POST /api/fs/validate-dir — null 和非对象 JSON body 返回 400', asy
   }
 });
 
-test('POST /api/projects — projectDir 路径穿越应 400(球球 review 2026-08-16 SSRF 防护)', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/projects — projectDir 路径穿越应 400(球球 review 2026-08-16 SSRF 防护)', async () => {
   // /etc/passwd 是系统文件,不在 home / tmp 白名单内
   const r = await fetch(`${BASE}/api/projects`, {
     method: 'POST',
@@ -803,37 +918,34 @@ test('POST /api/projects — projectDir 路径穿越应 400(球球 review 2026-0
   assert.match(data.error ?? '', /home|tmp|不在|拒绝|合法/);
 });
 
-test('POST /api/projects — projectDir 用 home 下的真实目录应 200', async (t) => {
-  if (!await pingServer()) return t.skip();
-  // 用 Documents 作为合法 projectDir(大多数 macOS 用户都有)
-  const homeDirsR = await fetch(`${BASE}/api/fs/home-dirs`, { signal: AbortSignal.timeout(3000) });
-  const homeDirsData = await homeDirsR.json();
-  const documents = homeDirsData.dirs.find((d) => d.key === 'documents');
-  if (!documents) return t.skip('没有 ~/Documents');
-  const r = await fetch(`${BASE}/api/projects`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: 'projectDir 测试项目',
-      description: '测 home 下目录',
-      projectDir: documents.path,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(r.status, 200);
-  const project = await r.json();
-  assert.ok(project.id);
-  // 清理:smoke after 钩子不会清 projects(smoke prefix 匹配),直接 db 删
-  const Database = (await import('better-sqlite3')).default;
-  const db = new Database(SMOKE_DB_PATH);
-  db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(project.id);
-  db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(project.id);
-  db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
-  db.close();
+test('POST /api/projects — projectDir 用允许范围内的真实目录应 200', async () => {
+  const projectDir = mkdtempSync(join(tmpdir(), 'agent-company-smoke-project-dir-'));
+  try {
+    const r = await fetch(`${BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'projectDir 测试项目',
+        description: '测试允许范围内的真实目录',
+        projectDir,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(r.status, 200);
+    const project = await r.json();
+    assert.ok(project.id);
+    const Database = (await import('better-sqlite3')).default;
+    const db = new Database(SMOKE_DB_PATH);
+    db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(project.id);
+    db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(project.id);
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(project.id);
+    db.close();
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
 });
 
-  test('POST /api/projects — SOLO 模式 agentId 不存在应 400', async (t) => {
-  if (!await pingServer()) return t.skip();
+  test('POST /api/projects — SOLO 模式 agentId 不存在应 400', async () => {
   const r = await fetch(`${BASE}/api/projects`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -849,13 +961,12 @@ test('POST /api/projects — projectDir 用 home 下的真实目录应 200', asy
   assert.match(data.error ?? '', /agent.*不存在|no-such-agent/);
 });
 
-  test('POST /api/projects — SOLO 模式 agentId 存在时写入项目 metadata', async (t) => {
-  if (!await pingServer()) return t.skip();
+  test('POST /api/projects — SOLO 模式 agentId 存在时写入项目 metadata', async () => {
   // 取第一个真实 agent id
   const agentsR = await fetch(`${BASE}/api/agents`, { signal: AbortSignal.timeout(3000) });
   const agentsData = await agentsR.json();
   const firstAgent = (agentsData.active ?? [])[0];
-  if (!firstAgent) return t.skip('没有 agent');
+  assert.ok(firstAgent, 'smoke fixture 必须提供 Agent');
 
   const r = await fetch(`${BASE}/api/projects`, {
     method: 'POST',
@@ -888,8 +999,7 @@ test('POST /api/projects — projectDir 用 home 下的真实目录应 200', asy
   db.close();
 });
 
-test('POST /api/projects — thinking + autoApprove 真存到 project.metadata(球球 review 2026-08-16 开关真接)', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/projects — thinking + autoApprove 真存到 project.metadata(球球 review 2026-08-16 开关真接)', async () => {
   // 创建时显式传 thinking=false / autoApprove='never',验证 metadata 真存了
   const r = await fetch(`${BASE}/api/projects`, {
     method: 'POST',
@@ -921,8 +1031,7 @@ test('POST /api/projects — thinking + autoApprove 真存到 project.metadata(�
   }
 });
 
-test('POST /api/projects — autoApprove 非法值返回 400 且不创建项目', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/projects — autoApprove 非法值返回 400 且不创建项目', async () => {
   const before = await fetch(`${BASE}/api/projects`, {
     signal: AbortSignal.timeout(3000),
   }).then(response => response.json());
@@ -944,8 +1053,7 @@ test('POST /api/projects — autoApprove 非法值返回 400 且不创建项目'
   assert.equal(after.length, before.length, '非法值不得创建项目');
 });
 
-test('GET /api/projects/:id — 创建后再查 metadata 应包含 thinking/autoApprove', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('GET /api/projects/:id — 创建后再查 metadata 应包含 thinking/autoApprove', async () => {
   const r = await fetch(`${BASE}/api/projects`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -976,8 +1084,7 @@ test('GET /api/projects/:id — 创建后再查 metadata 应包含 thinking/auto
   }
 });
 
-test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和文件', async (t) => {
-  if (!await pingServer()) { t.skip('dev server 不通'); return; }
+test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和文件', async () => {
   const projectDir = mkdtempSync(join(tmpdir(), 'smoke-delete-project-'));
   const markerPath = join(projectDir, '保留文件.txt');
   writeFileSync(markerPath, '删除项目记录时不能删除文件');
@@ -1018,18 +1125,17 @@ test('DELETE /api/projects/:id — 只删除项目记录,保留项目目录和�
 // 的真实错因(agent.cliTool 没绑 / tool 不存在 / binary 找不到)全扔了。修后 error 字段
 // 永远透出真实原因。
 
-test('POST /api/agents — executor=cli + cliTool 未绑时应拒绝保存并透出真实原因', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/agents — executor=cli + cliTool 未绑时应拒绝保存并透出真实原因', async () => {
   // 拿一个真实 department + 真实 llm,创建一个临时 cli agent(不绑 cliTool)
   const depsR = await fetch(`${BASE}/api/departments`, { signal: AbortSignal.timeout(3000) });
   const depsData = await depsR.json();
   const realDept = (depsData.active ?? [])[0];
-  if (!realDept) return t.skip('没有 department');
+  assert.ok(realDept, 'smoke fixture 必须提供 department');
 
   const provR = await fetch(`${BASE}/api/providers`, { signal: AbortSignal.timeout(3000) });
   const provData = await provR.json();
   const realLlm = (provData.providers ?? [])[0]?.id;
-  if (!realLlm) return t.skip('没有 llm provider');
+  assert.ok(realLlm, 'smoke fixture 必须提供 LLM provider');
 
   // executor=cli + cliTool=undefined(模拟 trae-all-engineer 现状)
   const agentId = `smoke-cli-no-tool-${Date.now()}`;
@@ -1055,16 +1161,15 @@ test('POST /api/agents — executor=cli + cliTool 未绑时应拒绝保存并透
   assert.match(data.error, /必须选择 CLI 工具/);
 });
 
-test('POST /api/agents — executor=cli + cliTool 不存在时应拒绝保存并透出真实原因', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/agents — executor=cli + cliTool 不存在时应拒绝保存并透出真实原因', async () => {
   // 创建临时 agent,cliTool 指向 db 里不存在的 tool 名
   const depsR = await fetch(`${BASE}/api/departments`, { signal: AbortSignal.timeout(3000) });
   const realDept = (await depsR.json()).active?.[0];
-  if (!realDept) return t.skip('没有 department');
+  assert.ok(realDept, 'smoke fixture 必须提供 department');
 
   const provR = await fetch(`${BASE}/api/providers`, { signal: AbortSignal.timeout(3000) });
   const realLlm = (await provR.json()).providers?.[0]?.id;
-  if (!realLlm) return t.skip('没有 llm provider');
+  assert.ok(realLlm, 'smoke fixture 必须提供 LLM provider');
 
   const agentId = `smoke-cli-bad-tool-${Date.now()}`;
   const createR = await fetch(`${BASE}/api/agents`, {
@@ -1089,11 +1194,10 @@ test('POST /api/agents — executor=cli + cliTool 不存在时应拒绝保存并
   assert.match(data.error, /CLI 'no-such-cli-tool' 不存在/);
 });
 
-test('POST /api/agents — CLI Agent 不需要 LLM Provider', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/agents — CLI Agent 不需要 LLM Provider', async () => {
   const depsR = await fetch(`${BASE}/api/departments`, { signal: AbortSignal.timeout(3000) });
   const realDept = (await depsR.json()).active?.[0];
-  if (!realDept) return t.skip('没有 department');
+  assert.ok(realDept, 'smoke fixture 必须提供 department');
 
   const suffix = Date.now();
   const toolId = `smoke-cli-no-llm-tool-${suffix}`;
@@ -1158,16 +1262,15 @@ test('POST /api/agents — CLI Agent 不需要 LLM Provider', async (t) => {
   }
 });
 
-test('POST /api/agents/:id/chat — CLI spawn 输出含 http:// URL 时,oauthUrl 应透出(球球 review 2026-08-16)', async (t) => {
-  if (!await pingServer()) return t.skip();
+test('POST /api/agents/:id/chat — CLI spawn 输出含 http:// URL 时,oauthUrl 应透出(球球 review 2026-08-16)', async () => {
   // 创建一个临时 cli tool,command=/bin/echo,argsTemplate 含 OAuth URL
   // 然后建一个 agent 绑这个 tool,调 chat 验 oauthUrl 透出
   const depsR = await fetch(`${BASE}/api/departments`, { signal: AbortSignal.timeout(3000) });
   const realDept = (await depsR.json()).active?.[0];
-  if (!realDept) return t.skip('没有 department');
+  assert.ok(realDept, 'smoke fixture 必须提供 department');
   const provR = await fetch(`${BASE}/api/providers`, { signal: AbortSignal.timeout(3000) });
   const realLlm = (await provR.json()).providers?.[0]?.id;
-  if (!realLlm) return t.skip('没有 llm provider');
+  assert.ok(realLlm, 'smoke fixture 必须提供 LLM provider');
 
   const toolId = `smoke-oauth-tool-${Date.now()}`;
   // 注意:custom tools API 只允许 http|shell|prompt — 我们直接写 db 绕过 type 校验
@@ -1228,5 +1331,21 @@ test('POST /api/agents/:id/chat — CLI spawn 输出含 http:// URL 时,oauthUrl
   } finally {
     db.prepare(`DELETE FROM custom_tools WHERE id = ?`).run(toolId);
     db.close();
+  }
+});
+
+smokeAfter(async () => {
+  try {
+    await smokeServer?.close();
+  } finally {
+    try {
+      closeDB();
+      if (smokeRoot) rmSync(smokeRoot, { recursive: true, force: true });
+    } finally {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
   }
 });

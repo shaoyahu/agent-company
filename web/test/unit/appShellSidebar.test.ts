@@ -53,6 +53,13 @@ test('侧边栏折叠态顶部保留图标并把展开按钮放到底部', () =>
   assert.match(cssSource, /\.app-sidebar__mobile-close[\s\S]*?display: none/);
 });
 
+test('侧边栏收起与展开只过渡列宽，折叠态隐藏元素不保留布局空间', () => {
+  assert.match(cssSource, /\.app-shell\s*\{[^}]*transition:\s*grid-template-columns 180ms cubic-bezier\(0\.2, 0, 0, 1\)/s);
+  assert.doesNotMatch(cssSource, /visibility:\s*hidden/);
+  assert.match(sidebarSource, /\{!collapsed && \(/);
+  assert.match(sidebarSource, /\{collapsed && \(/);
+});
+
 test('侧边栏不渲染导航快捷键文案', () => {
   assert.doesNotMatch(sidebarSource, /app-sidebar__shortcut/);
   assert.doesNotMatch(sidebarSource, /item\.shortcut/);

@@ -17,6 +17,7 @@
 
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { Buffer } from 'node:buffer';
 
 export interface SafeFetchOptions {
   /** 超时(毫秒),默认 15000 */
@@ -91,6 +92,37 @@ export class UnsafeURLError extends Error {
   }
 }
 
+export async function readResponseBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error('响应体字节限制必须是正整数');
+  }
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && Number(contentLength) > maxBytes) {
+    throw new Error(`响应体超过 ${maxBytes} 字节限制`);
+  }
+  if (!response.body) return Buffer.alloc(0);
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    length += value.byteLength;
+    if (length > maxBytes) {
+      await reader.cancel();
+      throw new Error(`响应体超过 ${maxBytes} 字节限制`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function readResponseText(response: Response, maxBytes: number): Promise<string> {
+  return (await readResponseBytes(response, maxBytes)).toString('utf8');
+}
+
 /**
  * SSRF-safe fetch 包装
  * @throws UnsafeURLError when URL points to a private/loopback/reserved range
@@ -101,6 +133,9 @@ export async function safeFetch(
   opts: SafeFetchOptions = {},
 ): Promise<Response> {
   const { timeoutMs = 15000, trustHost = false } = opts;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
+    throw new Error('timeoutMs 必须是 1 到 60000 之间的整数');
+  }
 
   let parsed: URL;
   try {

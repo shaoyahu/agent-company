@@ -1,9 +1,13 @@
 import { useRef, useState } from 'react';
-import { Archive, Download, RotateCcw, Upload } from 'lucide-react';
+import { Archive, CheckCircle2, Download, Loader2, RotateCcw, Upload } from 'lucide-react';
 import { api } from '../../api/client';
 import { SectionHeader } from '../ui/SectionHeader';
 import { Button } from '../ui/Button';
+import { Modal } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
+import { useConfirm } from '../ui/useConfirm';
+
+const RESET_MIN_LOADING_MS = 1_000;
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -29,8 +33,10 @@ function backupFilename(): string {
 
 export function DataSettings() {
   const toast = useToast();
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState<'export' | 'import' | 'reset' | null>(null);
+  const [restoreState, setRestoreState] = useState<'idle' | 'loading' | 'success'>('idle');
 
   const handleExport = async () => {
     try {
@@ -56,7 +62,12 @@ export function DataSettings() {
       toast.push({ title: '导入失败', description: '请选择 zip 备份包', tone: 'danger' });
       return;
     }
-    const ok = window.confirm('导入会覆盖当前全部业务数据和用户添加的 skills。系统会先生成安全备份。确认继续？');
+    const ok = await confirm({
+      title: '导入数据',
+      message: '导入会覆盖当前全部业务数据和用户添加的 skills。请确认已自行导出需要保留的数据备份。',
+      confirmText: '导入并覆盖',
+      danger: true,
+    });
     if (!ok) return;
     try {
       setBusy('import');
@@ -73,14 +84,25 @@ export function DataSettings() {
   };
 
   const handleReset = async () => {
-    const ok = window.confirm('一键还原会清空当前全部业务数据和用户添加的 skills。系统会先生成安全备份。确认继续？');
+    const ok = await confirm({
+      title: '一键还原',
+      message: '一键还原会清空当前全部业务数据和用户添加的 skills，并恢复初始状态。请确认已自行导出需要保留的数据备份。',
+      confirmText: '还原',
+      danger: true,
+    });
     if (!ok) return;
     try {
       setBusy('reset');
+      setRestoreState('loading');
+      const startedAt = Date.now();
       await api.resetData();
-      toast.push({ title: '已还原初始状态', tone: 'ok' });
-      window.location.reload();
+      const remaining = RESET_MIN_LOADING_MS - (Date.now() - startedAt);
+      if (remaining > 0) {
+        await new Promise<void>(resolve => window.setTimeout(resolve, remaining));
+      }
+      setRestoreState('success');
     } catch (e: any) {
+      setRestoreState('idle');
       toast.push({ title: '还原失败', description: e.message, tone: 'danger' });
     } finally {
       setBusy(null);
@@ -113,9 +135,37 @@ export function DataSettings() {
         <section style={{ background: 'var(--surface)', border: '1px solid var(--danger-line)', borderRadius: 'var(--ui-radius)', padding: 16 }}>
           <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8 }}><RotateCcw size={16} />一键还原</h3>
           <p style={{ margin: '8px 0 12px', color: 'var(--text-2)', fontSize: 12 }}>清空当前业务数据和用户添加的 skills，恢复初始状态。</p>
-          <Button variant="danger" icon={<RotateCcw size={14} />} onClick={handleReset} disabled={busy !== null}>{busy === 'reset' ? '还原中' : '一键还原'}</Button>
+          <Button variant="danger" icon={<RotateCcw size={14} />} onClick={handleReset} disabled={busy !== null || restoreState !== 'idle'}>{busy === 'reset' ? '还原中' : '一键还原'}</Button>
         </section>
       </div>
+      {confirmDialog}
+      <Modal
+        open={restoreState !== 'idle'}
+        onClose={() => {}}
+        size="sm"
+        height="auto"
+        footer={restoreState === 'success' ? (
+          <Button variant="primary" onClick={() => window.location.reload()}>
+            完成
+          </Button>
+        ) : undefined}
+      >
+        <div style={{ padding: '28px 24px', display: 'grid', justifyItems: 'center', gap: 12, textAlign: 'center' }}>
+          {restoreState === 'loading' ? (
+            <>
+              <Loader2 size={28} className="animate-spin" color="var(--accent)" />
+              <strong>正在还原</strong>
+              <span style={{ color: 'var(--text-2)', fontSize: 13 }}>正在清空数据并恢复初始状态</span>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 size={28} color="var(--success)" />
+              <strong>还原成功</strong>
+              <span style={{ color: 'var(--text-2)', fontSize: 13 }}>点击完成后将重新启动应用</span>
+            </>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

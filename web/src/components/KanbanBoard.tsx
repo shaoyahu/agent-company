@@ -14,7 +14,7 @@
  */
 
 import { useCallback, useEffect, useState, useRef, type ReactNode } from 'react';
-import { Play, FastForward, Send, Circle, CircleDot, Check, AlertOctagon, MessageSquare, X } from 'lucide-react';
+import { Play, FastForward, Send, Circle, CircleDot, Check, AlertOctagon, MessageSquare, X, FolderGit2, ListChecks } from 'lucide-react';
 import { useViewport } from './ui/useViewport';
 import { api, type Project, type Task, type Message } from '../api/client';
 import { MentionTextarea } from '../components/chat/MentionTextarea';
@@ -31,6 +31,9 @@ import {
   formatAttachmentSize,
   type ProjectAttachment,
 } from '../features/dashboard/attachments';
+import { RepositoryExecutionSettings } from '../features/execution/RepositoryExecutionSettings';
+import { ExecutionReviewPanel } from '../features/execution/ExecutionReviewPanel';
+import type { SocketEvent } from '../features/messages/conversationEvents';
 
 const PHASES = [
   { id: 'prd', label: '需求', short: 'PRD' },
@@ -42,15 +45,23 @@ const PHASES = [
 
 interface KanbanProps {
   projectId: string;
-  lastEvent?: any;
+  lastEvent?: SocketEvent | null;
   connected: boolean;
+  connectionGeneration: number;
 }
 
-export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
+export function KanbanBoard({
+  projectId,
+  lastEvent,
+  connected,
+  connectionGeneration,
+}: KanbanProps) {
   const [data, setData] = useState<{ project: Project; tasks: Task[]; messages: Message[] } | null>(null);
   const [input, setInput] = useState('');
     const [chatAttachments, setChatAttachments] = useState<ProjectAttachment[]>([]);
   const [busy, setBusy] = useState(false);
+  const [repositorySettingsOpen, setRepositorySettingsOpen] = useState(false);
+  const [executionReviewOpen, setExecutionReviewOpen] = useState(false);
   const [awaitingReply, setAwaitingReply] = useState(false);
   // 缓存所有可用 agent(供 @ autocomplete)— 整个项目生命周期只拿一次
   const [allAgents, setAllAgents] = useState<Array<{ id: string; name?: string; role: string; avatar?: string; department: string }>>([]);
@@ -213,6 +224,28 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
         }
       />
 
+      <div className="project-board-tools">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => setRepositorySettingsOpen(true)}
+          icon={<FolderGit2 size={13} strokeWidth={1.75} />}
+        >
+          代码仓库
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          title="查看运行审查"
+          onClick={() => setExecutionReviewOpen(true)}
+          icon={<ListChecks size={13} strokeWidth={1.75} />}
+        >
+          运行审查
+        </Button>
+      </div>
+
       <div className={`project-board-layout${isSoloProject ? ' project-board-layout--solo' : ''}`}>
         {/* Kanban */}
         {!isSoloProject && (
@@ -301,6 +334,20 @@ export function KanbanBoard({ projectId, lastEvent, connected }: KanbanProps) {
           }}
         />
       </div>
+      <RepositoryExecutionSettings
+        open={repositorySettingsOpen}
+        projectId={projectId}
+        onClose={() => setRepositorySettingsOpen(false)}
+      />
+      <ExecutionReviewPanel
+        open={executionReviewOpen}
+        projectId={projectId}
+        projectTitle={project.title}
+        agents={allAgents}
+        lastEvent={lastEvent}
+        connectionGeneration={connectionGeneration}
+        onClose={() => setExecutionReviewOpen(false)}
+      />
     </div>
   );
 }

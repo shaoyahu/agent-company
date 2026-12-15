@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { saveProjectAttachments } from '../../src/api/projectAttachments.js';
@@ -64,6 +72,63 @@ test('saveProjectAttachments:拒绝数量和大小越界', async () => {
       ]),
       /单个附件不能超过 5MB/,
     );
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('saveProjectAttachments:拒绝非对象附件条目并返回中文错误', async () => {
+  const projectDir = mkdtempSync(join(tmpdir(), 'project-attachments-hostile-'));
+  try {
+    for (const value of [null, '', 1, [], '__proto__', 'constructor']) {
+      await assert.rejects(
+        saveProjectAttachments(projectDir, [value] as unknown as object[]),
+        /附件文件名非法/,
+        `应拒绝 ${String(value)}`,
+      );
+    }
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('saveProjectAttachments:拒绝符号链接的附件父目录', async () => {
+  const projectDir = mkdtempSync(join(tmpdir(), 'project-attachments-link-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'project-attachments-outside-'));
+  symlinkSync(outsideDir, join(projectDir, '.agent-company'));
+  try {
+    await assert.rejects(
+      saveProjectAttachments(projectDir, [{
+        name: '需求.txt',
+        size: 1,
+        contentBase64: Buffer.from('x').toString('base64'),
+      }]),
+      /符号链接/,
+    );
+    assert.equal(existsSync(join(outsideDir, 'attachments', '需求.txt')), false);
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('saveProjectAttachments:拒绝符号链接的附件文件', async () => {
+  const projectDir = mkdtempSync(join(tmpdir(), 'project-attachments-file-link-'));
+  const outsideFile = join(projectDir, 'outside.txt');
+  const attachmentsDir = join(projectDir, '.agent-company', 'attachments');
+  mkdirSync(attachmentsDir, { recursive: true });
+  writeFileSync(outsideFile, '保留原内容');
+  symlinkSync(outsideFile, join(attachmentsDir, '需求.txt'));
+  try {
+    await assert.rejects(
+      saveProjectAttachments(projectDir, [{
+        name: '需求.txt',
+        size: 1,
+        contentBase64: Buffer.from('x').toString('base64'),
+      }]),
+      /符号链接/,
+    );
+    assert.equal(readFileSync(outsideFile, 'utf8'), '保留原内容');
   } finally {
     rmSync(projectDir, { recursive: true, force: true });
   }

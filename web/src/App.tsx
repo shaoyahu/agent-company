@@ -72,6 +72,7 @@ function AppController() {
   const initialSidebar = useMemo(() => readSidebarPreference(), []);
   const [sidebarUserToggled, setSidebarUserToggled] = useState(initialSidebar.userToggled);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialSidebar.collapsed);
+  const [workflowSidebarActive, setWorkflowSidebarActive] = useState(false);
   const narrowViewport = useNarrowViewport();
   const { lastEvent, connected, connectionGeneration } = useWebSocket();
   const toast = useToast();
@@ -202,7 +203,7 @@ function AppController() {
   }, []);
 
   const effectiveSidebarCollapsed = !narrowViewport
-    && (sidebarUserToggled ? sidebarCollapsed : false);
+    && (workflowSidebarActive || (sidebarUserToggled ? sidebarCollapsed : false));
   const navigation = useMemo(
     () => buildNavigationModel(projects, navigate),
     [projects, navigate],
@@ -302,7 +303,7 @@ function AppController() {
         );
         break;
       case 'settings':
-        page = <SettingsView />;
+        page = <SettingsView onWorkflowActiveChange={setWorkflowSidebarActive} />;
         break;
       case 'project':
         page = (
@@ -310,6 +311,7 @@ function AppController() {
             projectId={route.projectId}
             lastEvent={lastEvent}
             connected={connected}
+            connectionGeneration={connectionGeneration}
           />
         );
         break;

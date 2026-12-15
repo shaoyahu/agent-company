@@ -14,7 +14,13 @@ import { ConfigService } from '../../src/store/config-merge.js';
 import { ConversationRepo } from '../../src/store/conversations.js';
 import { getDB } from '../../src/store/db.js';
 import { AgentRepo, DepartmentRepo } from '../../src/store/org.js';
+import {
+  ExecutionRunRepo,
+  RepositoryBindingRepo,
+} from '../../src/store/execution.js';
+import { ProjectRepo } from '../../src/store/repository.js';
 import { cleanupDB, freshDB, truncateAll } from '../helpers/db.js';
+import { createExecutionRuntime } from '../../src/execution/runtime.js';
 
 interface PendingCall {
   systemPrompt: string;
@@ -100,14 +106,21 @@ async function makeServer(provider: LLMProvider) {
     bindEvents() {},
     updateConfig() {},
   };
-  return createServer({
+  const executionRuntime = createExecutionRuntime({
+    dataDir: dir,
+    companyRoot: tmpdir(),
+  });
+    const server = await createServer({
     orchestrator: orchestrator as any,
     llmRegistry: registry,
     companyRoot: tmpdir(),
     bossName: '球球',
     providerRepo: {} as any,
     configService: new ConfigService(),
+    repositoryExecution:
+      executionRuntime.repositoryExecutionDependencies,
   }, { host: '127.0.0.1', port: 0 });
+    return { ...server, executionRuntime };
 }
 
 async function createDirect(
@@ -141,6 +154,95 @@ async function settle(): Promise<void> {
     await new Promise((resolve) => setImmediate(resolve));
   }
 }
+
+test('Server 将运行、执行事件和授权安全 DTO 广播到 WebSocket', async () => {
+  const provider = new ControlledProvider();
+  const server = await makeServer(provider);
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+  try {
+    await waitForSocketEvent(socket, event => event.type === 'connected');
+    new ProjectRepo().create({
+      id: 'execution-project',
+      title: '执行广播项目',
+      boss: '球球',
+      status: 'dev',
+      phase: 'dev',
+      metadata: {},
+    });
+    new RepositoryBindingRepo().create({
+      id: 'execution-binding',
+      projectId: 'execution-project',
+      repositoryRoot: '/Users/private/source',
+      repositoryIdentity: 'identity',
+    });
+    const run = new ExecutionRunRepo().create({
+      id: 'execution-run',
+      projectId: 'execution-project',
+      workflowNodeId: 'node-dev',
+      agentId: 'agent-a',
+      executorId: 'claude-code',
+      repositoryBindingId: 'execution-binding',
+      idempotencyKey: 'task:secret',
+      baseCommit: 'a'.repeat(40),
+      managedBranch: 'agent/execution-project/execution-run',
+      worktreePath: '/Users/private/worktree',
+      status: 'running',
+      permissionSnapshot: { 'workspace.read': 'allow' },
+      reviewStatus: 'pending',
+    });
+
+    const updatedPromise = waitForSocketEvent(
+      socket,
+      event => event.type === 'execution_updated',
+    );
+    server.executionRuntime.realtime.executionUpdated(run);
+    const updated = await updatedPromise;
+    assert.equal((updated.run as { projectId?: unknown }).projectId, 'execution-project');
+    assert.doesNotMatch(JSON.stringify(updated), /worktreePath|\/Users\/private|task:secret/);
+
+    const eventPromise = waitForSocketEvent(
+      socket,
+      event => event.type === 'execution_event',
+    );
+    server.executionRuntime.realtime.executionEvent({
+      id: 'execution-event',
+      executionRunId: run.id,
+      sequence: 1,
+      type: 'log',
+      payload: { chunk: '输出', cwd: '/Users/private/worktree' },
+      truncated: false,
+      createdAt: 1,
+    });
+    const executionEvent = await eventPromise;
+    assert.equal(executionEvent.projectId, 'execution-project');
+    assert.doesNotMatch(JSON.stringify(executionEvent), /\/Users\/private/);
+
+    const approvalPromise = waitForSocketEvent(
+      socket,
+      event => event.type === 'approval_requested',
+    );
+    server.executionRuntime.realtime.approvalRequested({
+      id: 'approval-event',
+      executionRunId: run.id,
+      permission: 'workspace.delete',
+      operation: { path: '/Users/private/source/old.ts' },
+      status: 'pending',
+      expiresAt: 10_000,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const approvalEvent = await approvalPromise;
+    assert.equal(approvalEvent.projectId, 'execution-project');
+    assert.equal(
+      (approvalEvent.approval as { enforcement?: unknown }).enforcement,
+      'audited',
+    );
+    assert.doesNotMatch(JSON.stringify(approvalEvent), /\/Users\/private/);
+  } finally {
+    socket.close();
+    await server.app.close();
+  }
+});
 
 function waitForSocketEvent(
   socket: WebSocket,

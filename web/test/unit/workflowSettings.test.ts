@@ -14,6 +14,10 @@ const settingsSource = readFileSync(
   new URL('../../src/components/SettingsView.tsx', import.meta.url),
   'utf8',
 );
+const appSource = readFileSync(
+  new URL('../../src/App.tsx', import.meta.url),
+  'utf8',
+);
 const workflowSettingsSource = readFileSync(
   new URL('../../src/components/settings/WorkflowSettings.tsx', import.meta.url),
   'utf8',
@@ -81,8 +85,6 @@ function workflow(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefiniti
     id: 'standard',
     name: '标准流程',
     description: '内置流程',
-    stages: [],
-    templates: {},
     graph: {
       version: 1,
       nodes: [
@@ -93,7 +95,6 @@ function workflow(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefiniti
         { id: 'edge-start-end', source: 'start', target: 'end', type: 'default' },
       ],
     },
-    legacyCompatible: true,
     builtIn: true,
     ...overrides,
   };
@@ -104,6 +105,39 @@ test('设置页包含公司流程 tab 并引用 WorkflowCanvas', () => {
   assert.match(settingsSource, /公司流程/);
   assert.match(workflowSettingsSource, /import\s+\{\s*WorkflowCanvas,?\s*\}/);
   assert.match(workflowSettingsSource, /<WorkflowCanvas/);
+});
+
+test('内置流程保留标识但允许删除', () => {
+  assert.match(workflowSettingsSource, /\{workflow\.builtIn && <span>内置<\/span>\}/);
+  assert.doesNotMatch(workflowSettingsSource, /if \(workflow\.builtIn\) \{[\s\S]{0,180}内置流程不能删除/);
+  assert.doesNotMatch(workflowSettingsSource, /disabled=\{workflow\.builtIn\}/);
+});
+
+test('项目创建菜单不在流程已删除后伪造内置流程', async () => {
+  const source = readFileSync(
+    new URL('../../src/components/dashboard/ChatInputBox.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(source, /workflows\.length > 0\s*\?\s*workflows\s*:\s*\[\{/);
+  assert.match(source, /暂无可用流程/);
+});
+
+test('公司流程激活时临时收起主侧边栏，离开后恢复用户偏好', () => {
+  assert.match(appSource, /const \[workflowSidebarActive, setWorkflowSidebarActive\] = useState\(false\)/);
+  assert.match(appSource, /workflowSidebarActive \|\| \(sidebarUserToggled \? sidebarCollapsed : false\)/);
+  assert.match(appSource, /<SettingsView onWorkflowActiveChange=\{setWorkflowSidebarActive\} \/>/);
+  assert.match(settingsSource, /onWorkflowActiveChange: \(active: boolean\) => void/);
+  assert.match(settingsSource, /onWorkflowActiveChange\(tab === 'workflows'\)/);
+  assert.match(settingsSource, /return \(\) => onWorkflowActiveChange\(false\)/);
+});
+
+test('公司流程默认展示列表，选择流程后才进入编辑器', () => {
+  assert.match(workflowSettingsSource, /useState<'list' \| 'editor'>\('list'\)/);
+  assert.match(workflowSettingsSource, /workflow-settings__list/);
+  assert.match(workflowSettingsSource, /workflow\.graph\.nodes\.length/);
+  assert.match(workflowSettingsSource, /setView\('editor'\)/);
+  assert.match(workflowSettingsSource, /返回流程列表/);
+  assert.doesNotMatch(workflowSettingsSource, /<Select/);
 });
 
 test('WorkflowSettings 订阅可注入 controller 状态', () => {
@@ -131,12 +165,26 @@ test('属性抽屉仅在 selectedElement 存在时打开', () => {
   assert.doesNotMatch(workflowCanvasSource, /<WorkflowInspector[^>]+open=/);
 });
 
-test('流程编辑器所有下拉使用 Select 且没有原生 select', () => {
+test('流程编辑器没有原生 select，节点属性下拉仍使用 Select', () => {
   for (const source of [workflowSettingsSource, workflowCanvasSource, workflowInspectorSource]) {
     assert.doesNotMatch(source, /<select(?:\s|>)/);
   }
-  assert.match(workflowSettingsSource, /<Select/);
   assert.match(workflowInspectorSource, /<Select/);
+});
+
+test('阶段属性提供验证命令编辑器并使用项目 Input Button Select', () => {
+  assert.match(workflowInspectorSource, /验证命令/);
+  assert.match(workflowInspectorSource, /绝对命令路径/);
+  assert.match(workflowInspectorSource, /参数/);
+  assert.match(workflowInspectorSource, /超时时间/);
+  assert.match(workflowInspectorSource, /createVerificationCommand/);
+  assert.match(workflowInspectorSource, /removeVerificationCommand/);
+  assert.match(workflowInspectorSource, /updateVerificationCommand/);
+  assert.match(workflowInspectorSource, /<Input/);
+  assert.match(workflowInspectorSource, /<Button/);
+  assert.match(workflowInspectorSource, /<Select/);
+  assert.doesNotMatch(workflowInspectorSource, /<select(?:\s|>)/);
+  assert.doesNotMatch(workflowInspectorSource, /JSON\.parse/);
 });
 
 test('Inspector 边类型选项复用模型层 source、target 和单例规则', () => {
@@ -189,6 +237,15 @@ test('每个流程 Handle 都提供中文可访问名称', () => {
   assert.ok(handles.length >= 2);
   for (const handle of handles) assert.match(handle, /aria-label=/);
   assert.match(workflowNodeSource, /aria-description="拖动此连接点创建连线"/);
+});
+
+test('条件节点只渲染已配置出口，并标注条件编号', () => {
+  assert.match(workflowNodeSource, /conditionExitCount/);
+  assert.match(workflowNodeSource, /Array\.from\(\{ length: conditionExitCount \}/);
+  assert.match(workflowNodeSource, /label=\{`条件 \$\{index \+ 1\}`\}/);
+  assert.match(workflowNodeSource, /label="默认出口"/);
+  assert.doesNotMatch(workflowNodeSource, /\['18%', '32%', '46%', '60%', '74%'\]/);
+  assert.match(workflowCssSource, /\.workflow-node__exit-label\s*\{/);
 });
 
 test('新建流程只有唯一 start/end', async () => {
@@ -282,23 +339,12 @@ test('删除当前流程后选择剩余流程且不再引用已删除项', async
   );
 });
 
-test('Provider 缺失或未知 providerId 时显示明确 fallback', async () => {
-  const module = await controllerModule();
-  assert.equal(typeof module.workflowProviderLabel, 'function');
-
-  assert.equal(module.workflowProviderLabel('', []), '未选择 Provider');
-  assert.equal(
-    module.workflowProviderLabel('missing', undefined),
-    'missing（Provider 不可用）',
-  );
-  assert.equal(
-    module.workflowProviderLabel('known', [{ id: 'known', model: 'gpt-5' }]),
-    'known · gpt-5',
-  );
-  assert.equal(
-    module.workflowProviderLabel('__proto__', [{ id: 'known', model: 'gpt-5' }]),
-    '__proto__（Provider 不可用）',
-  );
+test('流程编辑器仅加载 Agent，不加载或透传旧 Provider 配置', () => {
+  assert.doesNotMatch(workflowSettingsSource, /api\.providers\(\)/);
+  assert.doesNotMatch(workflowSettingsSource, /providerLabel|providers=/);
+  assert.doesNotMatch(workflowCanvasSource, /WorkflowProviderOption|providerLabel|providers/);
+  assert.doesNotMatch(workflowInspectorSource, /WorkflowProviderOption|providerLabel|providers/);
+  assert.doesNotMatch(workflowEditorModalSource, /WorkflowProviderOption|providerLabel|providers/);
 });
 
 test('空流程选择创建新草稿而不是返回流程不存在', async () => {
@@ -490,8 +536,9 @@ test('自动布局成功写入历史，撤回提升 revision 并拒绝过期布�
   assert.notDeepEqual(controller.getState().draft.graph, staleGraph);
 });
 
-test('流程设置下拉支持新建，命令栏提供可访问的撤回和重做图标按钮', () => {
-  assert.match(workflowSettingsSource, /onChange=\{selectOrCreateWorkflow\}/);
+test('流程列表提供新建入口，编辑命令栏保留可访问的撤回和重做按钮', () => {
+  assert.match(workflowSettingsSource, /onClick=\{createWorkflow\}/);
+  assert.match(workflowSettingsSource, /workflow-list-row__actions/);
   assert.match(workflowSettingsSource, /Undo2/);
   assert.match(workflowSettingsSource, /Redo2/);
   assert.match(workflowSettingsSource, /aria-label="撤回"/);
@@ -525,7 +572,7 @@ test('controller 加载并选择流程，反复选择内置流程不生成副本
     },
     load: async () => ({
       workflows: [standard, custom],
-      providers: [{ id: 'provider-main', model: 'gpt-5' }],
+      agents: [{ id: 'agent-main', name: '主 Agent', role: '研发' }],
     }),
     layout: async graph => graph,
     save: async () => {
@@ -541,7 +588,7 @@ test('controller 加载并选择流程，反复选择内置流程不生成副本
   assert.equal(controller.getState().selectedId, 'standard');
   assert.equal(controller.getState().draft.id, 'standard');
   assert.equal(controller.getState().draft.builtInSource, true);
-  assert.equal(controller.getState().providers[0]?.id, 'provider-main');
+  assert.equal(controller.getState().agents[0]?.id, 'agent-main');
 
   assert.equal(controller.selectWorkflow('custom').ok, true);
   assert.equal(controller.getState().draft.id, 'custom');
@@ -1334,6 +1381,27 @@ test('controller 删除当前自定义流程并选择剩余流程', async () => 
   assert.equal(controller.getState().selectedId, 'standard');
 });
 
+test('controller 允许删除内置流程', async () => {
+  const module = await controllerModule();
+  const deletedIds: string[] = [];
+  const controller = module.createWorkflowSettingsController({
+    now: () => 1,
+    load: async () => ({ workflows: [workflow()], providers: [] }),
+    layout: async graph => graph,
+    save: async () => {
+      throw new Error('本用例不应保存');
+    },
+    delete: async id => {
+      deletedIds.push(id);
+    },
+  });
+  await controller.load();
+
+  assert.equal((await controller.deleteCurrent()).ok, true);
+  assert.deepEqual(deletedIds, ['standard']);
+  assert.equal(controller.getState().workflows.length, 0);
+});
+
   test('WorkflowInspector 不再渲染已移除的旧循环节点配置', async () => {
   const vite = await createServer({
     root: new URL('../..', import.meta.url).pathname,
@@ -1402,4 +1470,10 @@ test('controller 删除当前自定义流程并选择剩余流程', async () => 
 test('ChatInputBox 流程菜单使用窄展示类型且不绕过 graph 必填合约', () => {
   assert.doesNotMatch(chatInputBoxSource, /as WorkflowDefinition/);
   assert.match(chatInputBoxSource, /workflows:\s*WorkflowMenuItem\[\]/);
+});
+
+test('ChatInputBox 从工作流图推导阶段摘要，不依赖旧 stages 字段', () => {
+  assert.match(chatInputBoxSource, /function workflowStageLabels\(/);
+  assert.match(chatInputBoxSource, /workflowStageLabels\(w\.graph\)\.join\(' → '\)/);
+  assert.doesNotMatch(chatInputBoxSource, /'stages'/);
 });

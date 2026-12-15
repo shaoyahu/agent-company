@@ -36,14 +36,37 @@ function parseControlResult(value: unknown): WorkflowNodeControlResult | undefin
 }
 
 function parseStringArray(value: unknown, label: string): string[] {
+  if (typeof value !== 'string') {
+    throw new Error(`${label} 数据损坏：必须是 JSON 字符串`);
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(typeof value === 'string' ? value : '[]');
+    parsed = JSON.parse(value);
   } catch {
     throw new Error(`${label} JSON 解析失败`);
   }
   if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
     throw new Error(`${label} 必须是字符串数组`);
+  }
+  return parsed;
+}
+
+function parseArtifactIds(value: unknown, label: string): string[] {
+  const parsed = typeof value === 'string'
+    ? parseStringArray(value, label)
+    : (() => {
+        if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+          throw new Error(`${label} 必须是字符串数组`);
+        }
+        return [...value] as string[];
+      })();
+  if (parsed.some((id) => (
+    id.trim() === ''
+    || id === '__proto__'
+    || id === 'constructor'
+    || id === 'prototype'
+  ))) {
+    throw new Error(`${label} 包含无效 ID`);
   }
   return parsed;
 }
@@ -78,6 +101,12 @@ function parseInputSnapshot(value: unknown): WorkflowNodeOutputInput[] {
       sourceName: input.sourceName,
       outputText: input.outputText,
       outputFileRefs: [...input.outputFileRefs],
+      outputArtifactIds: input.outputArtifactIds === undefined
+        ? []
+          : parseArtifactIds(
+              input.outputArtifactIds,
+            `节点输入快照第 ${index + 1} 项 Artifact 引用`,
+          ),
     };
   });
 }
@@ -104,8 +133,9 @@ export class WorkflowNodeOutputRepo {
     this.db.prepare(
       `INSERT INTO workflow_node_outputs (
         id, project_id, workflow_node_id, workflow_node_type, run_id, iteration,
-        status, input_snapshot, output_text, output_task_ids, output_file_refs, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, '', '[]', '[]', ?)
+        status, input_snapshot, output_text, output_task_ids, output_file_refs,
+        output_artifact_ids, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, '', '[]', '[]', '[]', ?)
       ON CONFLICT(project_id, run_id) DO NOTHING`,
     ).run(
       randomUUID(),
@@ -136,18 +166,24 @@ export class WorkflowNodeOutputRepo {
       outputText: string;
       outputTaskIds: string[];
       outputFileRefs: string[];
+      outputArtifactIds: string[];
       controlResult?: WorkflowNodeControlResult;
     },
   ): WorkflowNodeOutput {
+    parseStringArray(JSON.stringify(result.outputTaskIds), '节点输出任务引用');
+    parseStringArray(JSON.stringify(result.outputFileRefs), '节点输出文件引用');
+    parseArtifactIds(result.outputArtifactIds, '节点输出 Artifact 引用');
     const update = this.db.prepare(
       `UPDATE workflow_node_outputs
        SET status = 'completed', output_text = ?, output_task_ids = ?,
-           output_file_refs = ?, control_result = ?, error = NULL, completed_at = ?
+             output_file_refs = ?, output_artifact_ids = ?, control_result = ?,
+             error = NULL, completed_at = ?
        WHERE project_id = ? AND run_id = ?`,
     ).run(
       result.outputText,
       JSON.stringify(result.outputTaskIds),
       JSON.stringify(result.outputFileRefs),
+      JSON.stringify(result.outputArtifactIds),
       result.controlResult ? JSON.stringify(result.controlResult) : null,
       Date.now(),
       projectId,
@@ -159,12 +195,45 @@ export class WorkflowNodeOutputRepo {
     return output;
   }
 
-  fail(projectId: string, runId: string, error: string): WorkflowNodeOutput {
+  fail(
+    projectId: string,
+    runId: string,
+    result: string | {
+      error: string;
+      outputText: string;
+      outputTaskIds: string[];
+      outputFileRefs: string[];
+      outputArtifactIds: string[];
+    },
+  ): WorkflowNodeOutput {
+    const failure = typeof result === 'string'
+      ? {
+          error: result,
+          outputText: '',
+          outputTaskIds: [],
+          outputFileRefs: [],
+          outputArtifactIds: [],
+        }
+      : result;
+    parseStringArray(JSON.stringify(failure.outputTaskIds), '节点输出任务引用');
+    parseStringArray(JSON.stringify(failure.outputFileRefs), '节点输出文件引用');
+    parseArtifactIds(failure.outputArtifactIds, '节点输出 Artifact 引用');
     const update = this.db.prepare(
       `UPDATE workflow_node_outputs
-       SET status = 'failed', error = ?, completed_at = ?
+         SET status = 'failed', output_text = ?, output_task_ids = ?,
+             output_file_refs = ?, output_artifact_ids = ?, error = ?,
+             completed_at = ?
        WHERE project_id = ? AND run_id = ?`,
-    ).run(error, Date.now(), projectId, runId);
+    ).run(
+      failure.outputText,
+      JSON.stringify(failure.outputTaskIds),
+      JSON.stringify(failure.outputFileRefs),
+      JSON.stringify(failure.outputArtifactIds),
+      failure.error,
+      Date.now(),
+      projectId,
+      runId,
+    );
     if (update.changes !== 1) throw new Error('节点运行记录不存在');
     const output = this.getByRun(projectId, runId);
     if (!output) throw new Error('节点运行记录不存在');
@@ -184,6 +253,35 @@ export class WorkflowNodeOutputRepo {
        WHERE project_id = ? AND workflow_node_id = ? AND iteration = ? AND status = 'completed'
        ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
     ).get(projectId, nodeId, iteration) as Record<string, unknown> | undefined;
+    return row ? this.fromRow(row) : null;
+  }
+
+  findLatestCompletedAnyIteration(projectId: string, nodeId: string): WorkflowNodeOutput | null {
+    const row = this.db.prepare(
+      `SELECT * FROM workflow_node_outputs
+       WHERE project_id = ? AND workflow_node_id = ? AND status = 'completed'
+       ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
+    ).get(projectId, nodeId) as Record<string, unknown> | undefined;
+    return row ? this.fromRow(row) : null;
+  }
+
+  findLatestTerminal(projectId: string, nodeId: string, iteration: number): WorkflowNodeOutput | null {
+    const row = this.db.prepare(
+      `SELECT * FROM workflow_node_outputs
+       WHERE project_id = ? AND workflow_node_id = ? AND iteration = ?
+         AND status IN ('completed', 'failed')
+       ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
+    ).get(projectId, nodeId, iteration) as Record<string, unknown> | undefined;
+    return row ? this.fromRow(row) : null;
+  }
+
+  findLatestTerminalAnyIteration(projectId: string, nodeId: string): WorkflowNodeOutput | null {
+    const row = this.db.prepare(
+      `SELECT * FROM workflow_node_outputs
+       WHERE project_id = ? AND workflow_node_id = ?
+         AND status IN ('completed', 'failed')
+       ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
+    ).get(projectId, nodeId) as Record<string, unknown> | undefined;
     return row ? this.fromRow(row) : null;
   }
 
@@ -226,6 +324,10 @@ export class WorkflowNodeOutputRepo {
       outputText: row.output_text,
       outputTaskIds: parseStringArray(row.output_task_ids, '节点输出任务引用'),
       outputFileRefs: parseStringArray(row.output_file_refs, '节点输出文件引用'),
+        outputArtifactIds: parseArtifactIds(
+        row.output_artifact_ids,
+        '节点输出 Artifact 引用',
+      ),
       controlResult: parseControlResult(row.control_result),
       error: typeof row.error === 'string' ? row.error : undefined,
       createdAt,

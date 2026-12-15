@@ -28,7 +28,6 @@ export function createWorkflowRuntime(graph: WorkflowGraph): WorkflowRuntimeStat
     currentIteration: 0,
     nodeRuns: [],
     loopCounts: {},
-    schedulerDecisions: [],
   };
 }
 

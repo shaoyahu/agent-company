@@ -7,11 +7,13 @@ import {
   existsSync,
   readFileSync,
   rmSync,
+  symlinkSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getDB, closeDB } from '../../src/store/db.js';
 import { exportBackup, importBackup, resetData } from '../../src/api/dataBackup.js';
+import { WorkflowRepo } from '../../src/store/workflows.js';
 import { readZip, createZip } from '../../src/utils/zipArchive.js';
 
 let root: string;
@@ -73,6 +75,23 @@ test('exportBackup 导出 manifest/database 和 user/project skills', () => {
   assert.equal(database.tables.departments[0].id, 'd1');
 });
 
+test('exportBackup 拒绝指向 skills 根目录外的符号链接目录', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'agent-company-backup-outside-'));
+  const userSkillsRoot = join(fakeHome, '.minimax', 'skills');
+  mkdirSync(userSkillsRoot, { recursive: true });
+  writeFileSync(join(outside, 'SKILL.md'), '---\nname: outside\ndescription: 外部\n---\n\nsecret');
+  symlinkSync(outside, join(userSkillsRoot, 'linked-skill'));
+
+  try {
+    assert.throws(
+      () => exportBackup({ companyRoot: root }),
+      /符号链接/,
+    );
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test('importBackup 恢复 SQLite 行和 skills', () => {
   seedData();
   const zip = exportBackup({ companyRoot: root });
@@ -101,15 +120,84 @@ test('importBackup 拒绝未知表', () => {
   );
 });
 
-test('resetData 清空 SQLite 和 skills 并生成安全备份', () => {
+test('importBackup 拒绝包含非法 SQL 列名的备份行', () => {
+  const zip = createZip([
+    { path: 'manifest.json', data: JSON.stringify({ app: 'agent-company', format: 'agent-company-backup', version: 1 }) },
+    {
+      path: 'database.json',
+      data: JSON.stringify({
+        tables: {
+          departments: [{ 'id) VALUES ("injected"); DELETE FROM departments; --': 'injected' }],
+        },
+      }),
+    },
+  ]);
+
+  assert.throws(
+    () => importBackup({ companyRoot: root, zipBuffer: zip }),
+    /非法列/,
+  );
+});
+
+test('resetData 清空 SQLite 和 skills，默认不生成安全备份', () => {
   seedData();
-  const result = resetData({ companyRoot: root, createSafetyBackup: true });
+  const result = resetData({ companyRoot: root });
   const db = getDB();
   const count = db.prepare(`SELECT COUNT(*) AS count FROM departments`).get() as { count: number };
 
   assert.equal(count.count, 0);
   assert.equal(existsSync(join(fakeHome, '.minimax', 'skills', 'demo-user')), false);
   assert.equal(existsSync(join(root, '.minimax', 'skills', 'demo-project')), false);
-  assert.equal(existsSync(result.backupPath), true);
-  assert.ok(readFileSync(result.backupPath).length > 0);
+  assert.equal(result.backupPath, '');
+});
+
+test('resetData 恢复可删除的标准软件开发流程', () => {
+  const workflows = new WorkflowRepo();
+  const standard = workflows.get('standard');
+  assert.equal(standard?.name, '标准软件开发流程');
+  assert.equal(standard?.builtIn, true);
+  assert.equal(workflows.delete('standard'), true);
+  assert.equal(workflows.get('standard'), null);
+
+  const result = resetData({ companyRoot: root, createSafetyBackup: false });
+  const restored = new WorkflowRepo().get('standard');
+
+  assert.equal(result.tableRows.workflows, 1);
+  assert.equal(restored?.name, '标准软件开发流程');
+  assert.equal(restored?.builtIn, true);
+});
+
+test('新流程写入只持久化 graph，不反向写入旧 stages 和 templates 投影', () => {
+  const repo = new WorkflowRepo();
+  repo.upsert({
+    id: 'agent-driven',
+    name: 'Agent 驱动流程',
+    graph: {
+      version: 1,
+      nodes: [
+        { id: 'start', type: 'start' },
+        {
+          id: 'stage',
+          type: 'stage',
+          stage: 'build',
+          name: '构建',
+          description: '',
+          agentId: '',
+          inputNodeIds: [],
+          prompt: '',
+        },
+        { id: 'end', type: 'end' },
+      ],
+      edges: [
+        { id: 'start-stage', source: 'start', target: 'stage', type: 'default' },
+        { id: 'stage-end', source: 'stage', target: 'end', type: 'default' },
+      ],
+    },
+  });
+
+  const row = getDB().prepare(
+    `SELECT stages, templates FROM workflows WHERE id = ?`,
+  ).get('agent-driven') as { stages: string; templates: string };
+  assert.equal(row.stages, '[]');
+  assert.equal(row.templates, '{}');
 });

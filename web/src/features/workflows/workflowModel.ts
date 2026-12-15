@@ -2,7 +2,10 @@ import type { Edge, Node } from '@xyflow/react';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import type { WorkflowCondition, WorkflowEdge, WorkflowGraph, WorkflowNode } from '../../api/client';
 
-export type WorkflowNodeData = { workflowNode: WorkflowNode };
+export type WorkflowNodeData = {
+  workflowNode: WorkflowNode;
+  conditionExitCount?: number;
+};
 export type WorkflowEdgeData = { workflowEdge: WorkflowEdge };
 export type WorkflowFlowNode = Node<WorkflowNodeData, 'workflow'>;
 export type WorkflowFlowEdge = Edge<WorkflowEdgeData, 'smoothstep'> & {
@@ -20,6 +23,11 @@ export interface WorkflowConnectionDraft {
 const LOOP_LIMITS = new Set([3, 10, 20, 40, 100]);
 const NODE_WIDTH = 220;
 const NODE_HEIGHT = 120;
+const MAX_VERIFICATION_TIMEOUT_MS = 300_000;
+
+export type VerificationCommand = NonNullable<
+  Extract<WorkflowNode, { type: 'stage' }>['verificationCommands']
+>[number];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -57,6 +65,45 @@ export function getReachableUpstreamNodes(graph: WorkflowGraph, nodeId: string):
   return graph.nodes.filter(node => ids.has(node.id));
 }
 
+function isLoopFeedbackTarget(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+  source: Extract<WorkflowNode, { type: 'loop_end' }>,
+): boolean {
+  if (targetNodeId === source.id || targetNodeId === source.startNodeId) return false;
+  const start = graph.nodes.find(
+    (node): node is Extract<WorkflowNode, { type: 'loop_start' }> => (
+      node.id === source.startNodeId
+      && node.type === 'loop_start'
+      && node.loopId === source.loopId
+    ),
+  );
+  if (!start) return false;
+  const visited = new Set<string>();
+  const pending = [start.id];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || visited.has(current) || current === source.id) continue;
+    if (current === targetNodeId) return true;
+    visited.add(current);
+    pending.push(
+      ...graph.edges
+        .filter(edge => edge.source === current && edge.type !== 'loop_back')
+        .map(edge => edge.target),
+    );
+  }
+  return false;
+}
+
+export function getLoopFeedbackInputNodes(graph: WorkflowGraph, nodeId: string): WorkflowNode[] {
+  if (!isNonBlank(nodeId)) return [];
+  return graph.nodes.filter(
+    (node): node is Extract<WorkflowNode, { type: 'loop_end' }> => (
+      node.type === 'loop_end' && isLoopFeedbackTarget(graph, nodeId, node)
+    ),
+  );
+}
+
 function edgeSourceHandle(edge: WorkflowEdge, source: WorkflowNode | undefined, graph: WorkflowGraph): string {
   if (edge.type === 'loop_back') return 'loop_back';
   if (edge.type === 'condition') {
@@ -68,12 +115,22 @@ function edgeSourceHandle(edge: WorkflowEdge, source: WorkflowNode | undefined, 
 
 export function toReactFlow(graph: WorkflowGraph): { nodes: WorkflowFlowNode[]; edges: WorkflowFlowEdge[] } {
   const nodesById = new Map(graph.nodes.map(node => [node.id, node]));
+  const conditionExitCounts = new Map<string, number>();
+  for (const edge of graph.edges) {
+    if (edge.type !== 'condition') continue;
+    conditionExitCounts.set(edge.source, (conditionExitCounts.get(edge.source) ?? 0) + 1);
+  }
   return {
     nodes: graph.nodes.map((node, index) => ({
       id: node.id,
       type: 'workflow',
       position: node.position ? clone(node.position) : { x: index * 300, y: 80 },
-      data: { workflowNode: clone(node) },
+        data: {
+          workflowNode: clone(node),
+          ...(node.type === 'condition'
+            ? { conditionExitCount: conditionExitCounts.get(node.id) ?? 0 }
+            : {}),
+        },
       draggable: node.type !== 'start',
       deletable: node.type !== 'start',
     })),
@@ -118,12 +175,87 @@ export function createWorkflowGraph(): WorkflowGraph {
   };
 }
 
+export function createVerificationCommand(): VerificationCommand {
+  return {
+    command: '',
+    args: [],
+    timeoutMs: 60_000,
+  };
+}
+
+export function updateVerificationCommand(
+  commands: VerificationCommand[],
+  index: number,
+  patch: Partial<VerificationCommand>,
+): VerificationCommand[] {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= commands.length) {
+    return commands;
+  }
+  return commands.map((command, commandIndex) => commandIndex === index
+    ? {
+        ...command,
+        ...patch,
+        args: patch.args === undefined ? [...command.args] : [...patch.args],
+      }
+    : command);
+}
+
+export function removeVerificationCommand(
+  commands: VerificationCommand[],
+  index: number,
+): VerificationCommand[] {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= commands.length) {
+    return commands;
+  }
+  return commands.filter((_, commandIndex) => commandIndex !== index);
+}
+
+function validateVerificationCommands(
+  value: unknown,
+  nodeId: string,
+  errors: string[],
+): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    errors.push(`阶段节点“${nodeId}”的验证命令必须是数组`);
+    return;
+  }
+  for (const [index, rawCommand] of value.entries()) {
+    const label = `阶段节点“${nodeId}”验证命令 ${index + 1}`;
+    if (!isRecord(rawCommand)) {
+      errors.push(`${label}配置无效`);
+      continue;
+    }
+    if (
+      !isNonBlank(rawCommand.command)
+      || !rawCommand.command.startsWith('/')
+      || rawCommand.command.includes('\0')
+    ) {
+      errors.push(`${label}的命令必须是绝对路径`);
+    }
+    if (
+      !Array.isArray(rawCommand.args)
+      || rawCommand.args.some(
+        arg => typeof arg !== 'string' || arg.includes('\0'),
+      )
+    ) {
+      errors.push(`${label}的参数必须是字符串列表`);
+    }
+    if (
+      !Number.isSafeInteger(rawCommand.timeoutMs)
+      || (rawCommand.timeoutMs as number) < 1
+      || (rawCommand.timeoutMs as number) > MAX_VERIFICATION_TIMEOUT_MS
+    ) {
+      errors.push(`${label}的超时时间必须是 1 到 300000 毫秒之间的整数`);
+    }
+  }
+}
+
 function validateCondition(condition: unknown, label: string, errors: string[]): condition is WorkflowCondition {
   if (!isRecord(condition) || condition.type !== 'llm_judgment') {
     errors.push(`${label}必须使用 LLM 判断`);
     return false;
   }
-  if (!isNonBlank(condition.agentId)) errors.push(`${label}必须选择 Agent`);
   if (!isNonBlank(condition.prompt)) errors.push(`${label}的提示词不能为空`);
   if (!Array.isArray(condition.inputNodeIds) || condition.inputNodeIds.some(id => !isNonBlank(id))) errors.push(`${label}的接收信息无效`);
   return true;
@@ -137,7 +269,12 @@ export function validateWorkflowDraft(graph: WorkflowGraph): string[] {
     if (!isNonBlank(node.id)) { errors.push('节点 ID 不能为空'); continue; }
     if (ids.has(node.id)) errors.push(`存在重复的节点 ID“${node.id}”`);
     ids.set(node.id, node);
-    if (node.type === 'stage' && (!isNonBlank(node.name) || !isNonBlank(node.stage) || !isNonBlank(node.agentId))) errors.push(`阶段节点“${node.id}”必须填写名称、标识和 Agent`);
+    if (node.type === 'stage') {
+      if (!isNonBlank(node.name) || !isNonBlank(node.stage)) {
+        errors.push(`阶段节点“${node.id}”必须填写名称和标识`);
+      }
+      validateVerificationCommands(node.verificationCommands, node.id, errors);
+    }
     if (node.type === 'condition' && !isNonBlank(node.name)) errors.push(`条件节点“${node.id}”的名称不能为空`);
     if (node.type === 'loop_start' && (!isNonBlank(node.loopId) || (node.maxIterations !== null && !LOOP_LIMITS.has(node.maxIterations)))) errors.push(`循环开始节点“${node.id}”的循环次数无效`);
     if (node.type === 'loop_end') validateCondition(node.exitCondition, `循环判断节点“${node.id}”`, errors);

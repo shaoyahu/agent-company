@@ -108,19 +108,19 @@ export function AppSidebar({
             </div>
           </section>
         </div>
-          {collapsed && (
-            <div className="app-sidebar__expand-footer">
-              <button
-                className="app-sidebar__collapse"
-                type="button"
-                title="展开侧边栏"
-                aria-label="展开侧边栏"
-                onClick={onToggleCollapse}
-              >
-                <ChevronRight size={15} />
-              </button>
-            </div>
-          )}
+        {collapsed && (
+          <div className="app-sidebar__expand-footer">
+            <button
+              className="app-sidebar__collapse"
+              type="button"
+              title="展开侧边栏"
+              aria-label="展开侧边栏"
+              onClick={onToggleCollapse}
+            >
+              <ChevronRight size={15} />
+            </button>
+          </div>
+        )}
       </aside>
     </>
   );

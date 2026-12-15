@@ -1,3 +1,5 @@
+import type { VerificationCommand } from '../execution/gitGuard.js';
+
 export type WorkflowNodeType =
   | 'start'
   | 'stage'
@@ -29,6 +31,7 @@ export type WorkflowNode =
       agentId: string;
       inputNodeIds: string[];
       prompt: string;
+      verificationCommands?: VerificationCommand[];
     })
   | (WorkflowNodeBase & {
       type: 'condition';
